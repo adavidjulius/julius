@@ -15,8 +15,9 @@ if (-not $ScriptDir) {
 }
 
 $VenvPy = Join-Path $ScriptDir ".venv\Scripts\python.exe"
+$VenvCfg = Join-Path $ScriptDir ".venv\pyvenv.cfg"
 
-if (Test-Path $VenvPy) {
+if ((Test-Path $VenvPy) -and (Test-Path $VenvCfg)) {
     $PythonBin = $VenvPy
 } elseif ($env:VIRTUAL_ENV -and (Test-Path "$env:VIRTUAL_ENV\Scripts\python.exe")) {
     $PythonBin = "$env:VIRTUAL_ENV\Scripts\python.exe"

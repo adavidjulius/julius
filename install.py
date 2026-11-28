@@ -89,12 +89,12 @@ def log_err(msg: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Julius Universal Installer")
     parser.add_argument("--no-verify", action="store_true", help="Skip verification step")
-    parser.add_argument("--no-browser", action="store_true", help="Skip Playwright browser provisioning")
+    parser.add_argument("--skip-wizard", action="store_true", help="Skip interactive setup wizard")
     parser.add_argument("--python", default=None, help="Custom Python binary to use")
     args = parser.parse_args()
 
     _safe_print(get_banner())
-    total_steps = 5
+    total_steps = 4
 
     # 1. Environment & Platform check
     log_step(1, total_steps, "Detecting host environment")
@@ -155,19 +155,8 @@ def main() -> int:
     else:
         log_warn("No requirements file found, skipping dependency installation")
 
-    # 4. Playwright Browser provisioning
-    log_step(4, total_steps, "Setting up Playwright browser")
-    if args.no_browser or os.environ.get("JULIUS_SKIP_BROWSER") == "1":
-        print("  Skipping browser download (--no-browser specified).")
-    else:
-        cmd_pw = [str(venv_python), "-m", "playwright", "install", "chromium"]
-        res = subprocess.run(cmd_pw, check=False)
-        if res.returncode == 0:
-            log_ok("Chromium browser engine ready")
-        else:
-            log_warn("Playwright browser setup returned non-zero code.")
-
-    # 4b. TypeScript React Ink TUI provisioning
+    # 3. TypeScript React Ink TUI provisioning
+    log_step(3, total_steps, "Building TypeScript React Ink TUI")
     tui_ts_dir = PROJECT_ROOT / "src" / "tui_ts"
     npm_bin = shutil.which("npm") or shutil.which("pnpm")
     if tui_ts_dir.exists():
@@ -185,13 +174,8 @@ def main() -> int:
         else:
             log_warn("npm not found in PATH; TypeScript TUI build skipped.")
 
-    # 5. Configuration & Verification
-    log_step(5, total_steps, "Verifying setup")
-    env_file = PROJECT_ROOT / ".env"
-    env_example = PROJECT_ROOT / ".env.example"
-    if not env_file.exists() and env_example.exists():
-        shutil.copyfile(str(env_example), str(env_file))
-        log_ok("Created .env from .env.example")
+    # 4. Verification
+    log_step(4, total_steps, "Verifying setup")
 
     if not args.no_verify and os.environ.get("JULIUS_SKIP_VERIFY") != "1":
         verify_code = (
@@ -207,17 +191,13 @@ def main() -> int:
         else:
             log_warn(f"Verification output: {res.stderr}")
 
-    if sys.stdin.isatty() and not os.environ.get("CI"):
-        try:
-            from src.cli.setup_wizard import run_first_run_setup
-            run_first_run_setup(str(PROJECT_ROOT))
-        except Exception:
-            pass
+    if not args.skip_wizard and sys.stdin.isatty() and not os.environ.get("CI"):
+        subprocess.run([str(venv_python), str(PROJECT_ROOT / "run_agent.py"), "--setup", "--from-installer"], check=False)
 
     print("\n\033[1;32mInstallation Complete!\033[0m")
     print("---------------------------------------------------------")
     if IS_WINDOWS:
-        print("Launch Julius:     .\\julius.cmd  or  python julius.py")
+        print("Launch Julius:     julius  or  .\\julius.cmd")
     else:
         print("Launch Julius:     julius  or  ./julius")
     print("---------------------------------------------------------\n")

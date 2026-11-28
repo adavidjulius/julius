@@ -4,6 +4,21 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import { resolve, dirname, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+
+export function isValidPythonCandidate(cand: string): boolean {
+  if (!cand || !existsSync(cand)) {
+    return false;
+  }
+  const norm = cand.replace(/\\/g, '/').toLowerCase();
+  if (norm.includes('/.venv/') || norm.includes('/venv/')) {
+    const venvRoot = resolve(dirname(cand), '..');
+    if (!existsSync(join(venvRoot, 'pyvenv.cfg'))) {
+      return false;
+    }
+  }
+  return true;
+}
 import type {
   // Import or destructure parameter JuliusBridgeEvent
   JuliusBridgeEvent,
@@ -71,29 +86,33 @@ export class AgentBridge extends EventEmitter {
   }
 
   private resolvePythonExecutable(): string {
-    if (this.options.pythonPath && existsSync(this.options.pythonPath)) {
+    if (this.options.pythonPath && isValidPythonCandidate(this.options.pythonPath)) {
       return this.options.pythonPath;
     }
 
-    if (process.env.JULIUS_PYTHON_EXE && existsSync(process.env.JULIUS_PYTHON_EXE)) {
+    if (process.env.JULIUS_PYTHON_EXE && isValidPythonCandidate(process.env.JULIUS_PYTHON_EXE)) {
       return process.env.JULIUS_PYTHON_EXE;
     }
 
     const isWin = process.platform === 'win32';
     const venvRel = isWin ? join('.venv', 'Scripts', 'python.exe') : join('.venv', 'bin', 'python');
     const envRel = isWin ? join('Scripts', 'python.exe') : join('bin', 'python');
+    const home = homedir() || process.env.HOME || process.env.USERPROFILE || '';
 
-    // Try explicit venv paths
+    // Try explicit venv paths (validated with pyvenv.cfg check)
     const candidates = [
-      resolve(process.cwd(), venvRel),
+      process.env.JULIUS_REPO_ROOT ? resolve(process.env.JULIUS_REPO_ROOT, venvRel) : '',
       resolve(__dirname, '../../../../', venvRel),
+      this.options.workspaceDir ? resolve(this.options.workspaceDir, venvRel) : '',
+      resolve(process.cwd(), venvRel),
       resolve(process.cwd(), 'Julius', venvRel),
       process.env.VIRTUAL_ENV ? resolve(process.env.VIRTUAL_ENV, envRel) : '',
+      home ? join(home, '.julius', 'app', venvRel) : '',
       ...(isWin ? [] : ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']),
     ].filter(Boolean);
 
     for (const cand of candidates) {
-      if (existsSync(cand)) {
+      if (isValidPythonCandidate(cand)) {
         return cand;
       }
     }

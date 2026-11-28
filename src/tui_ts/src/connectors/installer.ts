@@ -28,6 +28,7 @@ import {
   isSafeRelativePath,
   validateManifest,
 } from './schema.js';
+import { buildWorkerCommand, loadConnectorEnv } from './spawn_util.js';
 
 export interface InstallOptions {
   yes?: boolean;
@@ -191,14 +192,99 @@ async function fetchBinaryFile(urlOrPath: string): Promise<Buffer> {
 function moveDirAtomic(srcDir: string, dstDir: string): void {
   mkdirSync(dirname(dstDir), { recursive: true });
   if (existsSync(dstDir)) {
-    rmSync(dstDir, { recursive: true, force: true });
+    rmSync(dstDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   try {
     renameSync(srcDir, dstDir);
   } catch {
     cpSync(srcDir, dstDir, { recursive: true });
-    rmSync(srcDir, { recursive: true, force: true });
+    rmSync(srcDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+}
+
+async function resolveRemoteConnectorUrl(
+  rawUrl: string,
+  cloneRootDir: string,
+): Promise<{
+  manifest: ConnectorManifest;
+  packageBaseUrl: string;
+  sourceLabel: string;
+  tempCloneDir?: string;
+}> {
+  const cleaned = rawUrl.trim().replace(/\/+$/, '');
+  const ghMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?(?:\/(tree|blob)\/([^/]+)(?:\/(.*))?)?$/i.exec(cleaned);
+  if (ghMatch) {
+    const [, owner, repo, refKind, branchOpt, subPathOpt] = ghMatch;
+    const subPath = (subPathOpt || '').replace(/^\/+|\/+$/g, '');
+    const branches = branchOpt ? [branchOpt] : ['main', 'master'];
+    for (const branch of branches) {
+      let manifestUrl: string;
+      if (refKind?.toLowerCase() === 'blob' && subPath.endsWith('.json')) {
+        manifestUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${subPath}`;
+      } else if (subPath) {
+        manifestUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${subPath}/connector.json`;
+      } else {
+        manifestUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/connector.json`;
+      }
+      try {
+        const res = await fetchTextWithTimeout(manifestUrl, 12000);
+        if (res.status >= 200 && res.status < 300) {
+          return {
+            manifest: validateManifest(JSON.parse(res.text)),
+            packageBaseUrl: manifestUrl.slice(0, manifestUrl.lastIndexOf('/')),
+            sourceLabel: manifestUrl,
+          };
+        }
+      } catch {
+        // Try next branch or git clone fallback
+      }
+    }
+
+    // Fallback: shallow git clone for repos or branches not served via raw HTTP
+    const repoUrl = `https://github.com/${owner}/${repo}.git`;
+    const tempCloneDir = join(cloneRootDir, `git-${randomUUID()}`);
+    mkdirSync(dirname(tempCloneDir), { recursive: true });
+    const cloneArgs = ['clone', '--depth', '1'];
+    if (branchOpt) cloneArgs.push('--branch', branchOpt);
+    cloneArgs.push(repoUrl, tempCloneDir);
+    const cloneRes = spawnSync('git', cloneArgs, {
+      shell: false,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    if (cloneRes.status === 0) {
+      const targetDir = subPath && refKind?.toLowerCase() !== 'blob'
+        ? join(tempCloneDir, subPath)
+        : tempCloneDir;
+      const manifestPath = refKind?.toLowerCase() === 'blob' && subPath.endsWith('.json')
+        ? join(tempCloneDir, subPath)
+        : join(targetDir, 'connector.json');
+      if (existsSync(manifestPath)) {
+        return {
+          manifest: validateManifest(JSON.parse(readFileSync(manifestPath, 'utf8'))),
+          packageBaseUrl: dirname(manifestPath),
+          sourceLabel: cleaned,
+          tempCloneDir,
+        };
+      }
+    }
+    if (existsSync(tempCloneDir)) {
+      rmSync(tempCloneDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+    throw new Error(`No valid connector.json found in GitHub repository: ${cleaned}`);
+  }
+
+  const manifestUrl = cleaned.endsWith('.json') ? cleaned : `${cleaned}/connector.json`;
+  const res = await fetchTextWithTimeout(manifestUrl, 15000);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`Failed to fetch connector manifest (${res.status}): ${manifestUrl}`);
+  }
+  return {
+    manifest: validateManifest(JSON.parse(res.text)),
+    packageBaseUrl: manifestUrl.slice(0, manifestUrl.lastIndexOf('/')),
+    sourceLabel: manifestUrl,
+  };
 }
 
 export async function linkConnector(
@@ -220,6 +306,7 @@ export async function linkConnector(
   let manifest: ConnectorManifest;
   let expectedFiles: Record<string, string> | undefined;
   let matchNote: string | undefined;
+  let tempCloneDir: string | undefined;
 
   const looksLikeUrl = /^https?:\/\//i.test(trimmed) || trimmed.startsWith('file://');
   const looksLikeLocalPath =
@@ -230,161 +317,168 @@ export async function linkConnector(
       /^[A-Za-z]:[\\/]/.test(trimmed) ||
       existsSync(trimmed));
 
-  if (looksLikeUrl) {
-    const manifestUrl = trimmed.endsWith('.json') ? trimmed : `${trimmed.replace(/\/+$/, '')}/connector.json`;
-    const res = await fetchTextWithTimeout(manifestUrl, 15000);
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`Failed to fetch connector manifest (${res.status}): ${manifestUrl}`);
-    }
-    manifest = validateManifest(JSON.parse(res.text));
-    packageBaseUrl = manifestUrl.slice(0, manifestUrl.lastIndexOf('/'));
-    sourceLabel = manifestUrl;
-  } else if (looksLikeLocalPath) {
-    const resolved = resolve(trimmed);
-    const manifestFile = statSync(resolved).isDirectory() ? join(resolved, 'connector.json') : resolved;
-    if (!existsSync(manifestFile)) {
-      throw new Error(`Missing connector.json at ${manifestFile}`);
-    }
-    manifest = validateManifest(JSON.parse(readFileSync(manifestFile, 'utf8')));
-    packageBaseUrl = dirname(manifestFile);
-    sourceLabel = packageBaseUrl;
-  } else {
-    const { index, baseUrl } = await loadCatalog();
-    const resolved = resolveCatalogEntry(index, trimmed);
-    if (resolved.matchType === 'none' || !resolved.entry) {
-      throw new Error(`Connector "${trimmed}" was not found in catalog.`);
-    }
-    const entry: CatalogEntry = resolved.entry;
-    if (options.version && entry.version !== options.version) {
-      throw new Error(`Requested version ${options.version} for "${entry.id}", catalog has ${entry.version}.`);
-    }
-    if (resolved.matchType === 'alias') {
-      matchNote = `Matched alias "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})`;
-    } else if (resolved.matchType === 'fuzzy') {
-      matchNote = `Did you mean "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})?`;
-    } else {
-      matchNote = `Resolved "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})`;
-    }
-
-    packageBaseUrl = getPackageBaseUrl(baseUrl, entry.manifest_path);
-    const manifestUrl = resolveFileUrl(baseUrl, entry.manifest_path.slice(0, entry.manifest_path.lastIndexOf('/')), 'connector.json');
-    const res = await fetchTextWithTimeout(manifestUrl, 15000);
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`Failed to download manifest for ${entry.id}: HTTP ${res.status}`);
-    }
-    manifest = validateManifest(JSON.parse(res.text));
-    expectedFiles = entry.files;
-    sourceLabel = `${baseUrl}/${entry.manifest_path}`;
-  }
-
-  if (options.onConfirm) {
-    const ok = await options.onConfirm(manifest, matchNote || `${manifest.id} (${manifest.trust_tier} · ${manifest.kind} · v${manifest.version})`);
-    if (!ok) {
-      throw new Error('Installation cancelled by user.');
-    }
-  }
-
   const root = getConnectorsRoot();
-  const stagingDir = join(root, '.staging', `${manifest.id}-${randomUUID()}`);
-  mkdirSync(stagingDir, { recursive: true });
-
-  const cleanupStaging = () => {
-    try {
-      if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup
-    }
-  };
-  const onSignal = () => {
-    cleanupStaging();
-    process.exit(130);
-  };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
 
   try {
-    options.onStage?.('downloading', manifest.id);
-
-    const pinnedDigests: Record<string, string> = {};
-    for (const relPath of manifest.install.files) {
-      if (!isSafeRelativePath(relPath)) {
-        throw new Error(`Refusing unsafe relative file path "${relPath}"`);
+    if (looksLikeUrl) {
+      const resolvedRemote = await resolveRemoteConnectorUrl(trimmed, join(root, '.staging'));
+      manifest = resolvedRemote.manifest;
+      packageBaseUrl = resolvedRemote.packageBaseUrl;
+      sourceLabel = resolvedRemote.sourceLabel;
+      tempCloneDir = resolvedRemote.tempCloneDir;
+    } else if (looksLikeLocalPath) {
+      const resolved = resolve(trimmed);
+      const manifestFile = statSync(resolved).isDirectory() ? join(resolved, 'connector.json') : resolved;
+      if (!existsSync(manifestFile)) {
+        throw new Error(`Missing connector.json at ${manifestFile}`);
       }
-      const fileUrl = /^https?:\/\//i.test(packageBaseUrl) || packageBaseUrl.startsWith('file://')
-        ? `${packageBaseUrl.replace(/\/+$/, '')}/${relPath.replace(/^\/+/, '')}`
-        : join(packageBaseUrl, relPath);
-      const data = await fetchBinaryFile(fileUrl);
-      const digest = sha256Buffer(data);
-      pinnedDigests[relPath] = digest;
+      manifest = validateManifest(JSON.parse(readFileSync(manifestFile, 'utf8')));
+      packageBaseUrl = dirname(manifestFile);
+      sourceLabel = packageBaseUrl;
+    } else {
+      const { index, baseUrl } = await loadCatalog();
+      const resolved = resolveCatalogEntry(index, trimmed);
+      if (resolved.matchType === 'none' || !resolved.entry) {
+        throw new Error(`Connector "${trimmed}" was not found in catalog.`);
+      }
+      const entry: CatalogEntry = resolved.entry;
+      if (options.version && entry.version !== options.version) {
+        throw new Error(`Requested version ${options.version} for "${entry.id}", catalog has ${entry.version}.`);
+      }
+      if (resolved.matchType === 'alias') {
+        matchNote = `Matched alias "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})`;
+      } else if (resolved.matchType === 'fuzzy') {
+        matchNote = `Did you mean "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})?`;
+      } else {
+        matchNote = `Resolved "${entry.id}" (${entry.trust_tier} · ${entry.kind} · v${entry.version})`;
+      }
 
-      const outPath = join(stagingDir, relPath);
-      mkdirSync(dirname(outPath), { recursive: true });
-      writeFileSync(outPath, data);
+      packageBaseUrl = getPackageBaseUrl(baseUrl, entry.manifest_path);
+      const cleanManifestPath = entry.manifest_path.replace(/^\/+/, '');
+      const slashIdx = cleanManifestPath.lastIndexOf('/');
+      const manifestDir = slashIdx >= 0 ? cleanManifestPath.slice(0, slashIdx) : '';
+      const manifestName = slashIdx >= 0 ? cleanManifestPath.slice(slashIdx + 1) : cleanManifestPath;
+      const manifestUrl = resolveFileUrl(baseUrl, manifestDir, manifestName);
+      const res = await fetchTextWithTimeout(manifestUrl, 15000);
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(`Failed to download manifest for ${entry.id}: HTTP ${res.status}`);
+      }
+      manifest = validateManifest(JSON.parse(res.text));
+      expectedFiles = entry.files;
+      sourceLabel = `${baseUrl}/${entry.manifest_path}`;
     }
 
-    options.onStage?.('verifying', manifest.id);
-    if (expectedFiles) {
-      for (const [relPath, expectedHex] of Object.entries(expectedFiles)) {
-        const actual = pinnedDigests[relPath];
-        if (!actual) {
-          throw new Error(`Expected file "${relPath}" missing from downloaded install set for "${manifest.id}"`);
-        }
-        if (actual !== expectedHex) {
-          throw new Error(`Checksum mismatch on "${manifest.id}/${relPath}": expected ${expectedHex}, got ${actual}`);
-        }
+    if (options.onConfirm) {
+      const ok = await options.onConfirm(manifest, matchNote || `${manifest.id} (${manifest.trust_tier} · ${manifest.kind} · v${manifest.version})`);
+      if (!ok) {
+        throw new Error('Installation cancelled by user.');
       }
     }
 
-    if (manifest.install.bootstrap_cmd && manifest.install.bootstrap_cmd.length > 0) {
-      options.onStage?.('bootstrapping', manifest.id);
-      const [bin, ...cmdArgs] = manifest.install.bootstrap_cmd;
-      const isWin = process.platform === 'win32';
-      const resolvedBin = isWin && ['npm', 'npx', 'pnpm', 'yarn', 'tsx'].includes(bin) ? `${bin}.cmd` : bin;
-      const res = spawnSync(resolvedBin, cmdArgs, {
-        cwd: stagingDir,
-        shell: false,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        encoding: 'utf8',
-      });
-      if (res.status !== 0) {
-        throw new Error(`Bootstrap failed (${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
+    const stagingDir = join(root, '.staging', `${manifest.id}-${randomUUID()}`);
+    mkdirSync(stagingDir, { recursive: true });
+
+    const cleanupStaging = () => {
+      try {
+        if (existsSync(stagingDir)) rmSync(stagingDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // Best-effort cleanup
       }
-    }
-
-    options.onStage?.('activating', manifest.id);
-    const targetDir = join(root, 'packages', manifest.id);
-    moveDirAtomic(stagingDir, targetDir);
-
-    const installed = readInstalledIndex();
-    const record: InstalledConnectorRecord = {
-      id: manifest.id,
-      display_name: manifest.display_name,
-      version: manifest.version,
-      kind: manifest.kind,
-      enabled: true,
-      trust_tier: manifest.trust_tier,
-      source: sourceLabel,
-      installed_at: new Date().toISOString(),
-      install_dir: targetDir,
-      manifest,
     };
-    installed.connectors[manifest.id] = record;
+    const onSignal = () => {
+      cleanupStaging();
+      process.exit(130);
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
 
-    const lock = readLockfile();
-    lock.connectors[manifest.id] = pinnedDigests;
+    try {
+      options.onStage?.('downloading', manifest.id);
 
-    writeAtomicJson(join(root, 'lock.json'), lock);
-    writeAtomicJson(join(root, 'installed.json'), installed);
+      const pinnedDigests: Record<string, string> = {};
+      for (const relPath of manifest.install.files) {
+        if (!isSafeRelativePath(relPath)) {
+          throw new Error(`Refusing unsafe relative file path "${relPath}"`);
+        }
+        const fileUrl = /^https?:\/\//i.test(packageBaseUrl) || packageBaseUrl.startsWith('file://')
+          ? `${packageBaseUrl.replace(/\/+$/, '')}/${relPath.replace(/^\/+/, '')}`
+          : join(packageBaseUrl, relPath);
+        const data = await fetchBinaryFile(fileUrl);
+        const digest = sha256Buffer(data);
+        pinnedDigests[relPath] = digest;
 
-    options.onStage?.('done', manifest.id);
-    return { record, matchNote };
-  } catch (err) {
-    cleanupStaging();
-    throw err;
+        const outPath = join(stagingDir, relPath);
+        mkdirSync(dirname(outPath), { recursive: true });
+        writeFileSync(outPath, data);
+      }
+
+      options.onStage?.('verifying', manifest.id);
+      if (expectedFiles) {
+        for (const [relPath, expectedHex] of Object.entries(expectedFiles)) {
+          const actual = pinnedDigests[relPath];
+          if (!actual) {
+            throw new Error(`Expected file "${relPath}" missing from downloaded install set for "${manifest.id}"`);
+          }
+          if (actual !== expectedHex) {
+            throw new Error(`Checksum mismatch on "${manifest.id}/${relPath}": expected ${expectedHex}, got ${actual}`);
+          }
+        }
+      }
+
+      if (manifest.install.bootstrap_cmd && manifest.install.bootstrap_cmd.length > 0) {
+        options.onStage?.('bootstrapping', manifest.id);
+        const { bin, args, useShell } = buildWorkerCommand(manifest.install.bootstrap_cmd, stagingDir);
+        const res = spawnSync(bin, args, {
+          cwd: stagingDir,
+          env: loadConnectorEnv(),
+          shell: useShell,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          encoding: 'utf8',
+        });
+        if (res.status !== 0) {
+          throw new Error(`Bootstrap failed (${res.status ?? res.error?.message ?? 'unknown'}): ${(res.stderr || res.stdout || '').trim()}`);
+        }
+      }
+
+      options.onStage?.('activating', manifest.id);
+      const targetDir = join(root, 'packages', manifest.id);
+      moveDirAtomic(stagingDir, targetDir);
+
+      const installed = readInstalledIndex();
+      const record: InstalledConnectorRecord = {
+        id: manifest.id,
+        display_name: manifest.display_name,
+        version: manifest.version,
+        kind: manifest.kind,
+        enabled: true,
+        trust_tier: manifest.trust_tier,
+        source: sourceLabel,
+        installed_at: new Date().toISOString(),
+        install_dir: targetDir,
+        manifest,
+      };
+      installed.connectors[manifest.id] = record;
+
+      const lock = readLockfile();
+      lock.connectors[manifest.id] = pinnedDigests;
+
+      writeAtomicJson(join(root, 'lock.json'), lock);
+      writeAtomicJson(join(root, 'installed.json'), installed);
+
+      options.onStage?.('done', manifest.id);
+      return { record, matchNote };
+    } catch (err) {
+      cleanupStaging();
+      throw err;
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
+    }
   } finally {
-    process.off('SIGINT', onSignal);
-    process.off('SIGTERM', onSignal);
+    if (tempCloneDir && existsSync(tempCloneDir)) {
+      rmSync(tempCloneDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 }
 
@@ -394,7 +488,7 @@ export function unlinkConnector(id: string): boolean {
   if (!rec) return false;
 
   if (existsSync(rec.install_dir)) {
-    rmSync(rec.install_dir, { recursive: true, force: true });
+    rmSync(rec.install_dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
   delete installed.connectors[id];
 

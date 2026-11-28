@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readInstalledIndex, readLockfile } from './installer.js';
 import { isSafeRelativePath } from './schema.js';
+import { buildWorkerCommand, loadConnectorEnv } from './spawn_util.js';
 
 const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
 const MAX_OUTPUT_CHARS = 65536;
 
 interface PendingCall {
@@ -23,43 +23,6 @@ interface ManagedWorker {
   idleTimer: NodeJS.Timeout | null;
   idleTtlMs: number;
   closing: boolean;
-}
-
-function resolveTsxEsmLoader(): string | null {
-  const candidates = [
-    resolve(__dirname, '../../node_modules/tsx/dist/esm/index.mjs'),
-    resolve(process.cwd(), 'node_modules/tsx/dist/esm/index.mjs'),
-    resolve(process.cwd(), 'src/tui_ts/node_modules/tsx/dist/esm/index.mjs'),
-  ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
-}
-
-const WINDOWS_CMD_BINS = new Set(['npm', 'npx', 'pnpm', 'yarn', 'tsx']);
-
-function buildWorkerCommand(rawCmd: string[], installDir: string): { bin: string; args: string[] } {
-  const [rawBin, ...rest] = rawCmd;
-  const bin = process.platform === 'win32' && WINDOWS_CMD_BINS.has(rawBin) ? `${rawBin}.cmd` : rawBin;
-  if (
-    (rawBin === 'node' || rawBin === process.execPath) &&
-    rest.some((a) => a.endsWith('.ts')) &&
-    !rest.some((a) => a.includes('tsx'))
-  ) {
-    const localTsx = join(installDir, 'node_modules/tsx/dist/esm/index.mjs');
-    const loader = existsSync(localTsx) ? localTsx : resolveTsxEsmLoader();
-    if (loader) {
-      return {
-        bin: rawBin === 'node' ? process.execPath : bin,
-        args: ['--import', loader, ...rest],
-      };
-    }
-  }
-  return {
-    bin: rawBin === 'node' ? process.execPath : bin,
-    args: rest,
-  };
 }
 
 export class ConnectorWorkerHost {
@@ -114,11 +77,12 @@ export class ConnectorWorkerHost {
       throw new Error(`Connector "${connectorId}" has no stdio-ndjson worker definition.`);
     }
 
-    const { bin, args } = buildWorkerCommand(workerSpec.command, rec.install_dir);
+    const { bin, args, useShell } = buildWorkerCommand(workerSpec.command, rec.install_dir);
     const proc = spawn(bin, args, {
       cwd: rec.install_dir,
+      env: loadConnectorEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
-      shell: false,
+      shell: useShell,
       windowsHide: true,
     });
 
@@ -183,7 +147,7 @@ export class ConnectorWorkerHost {
       }
     };
 
-    proc.on('exit', (code) => {
+    proc.on('close', (code) => {
       rejectAll(`Connector worker "${connectorId}" exited (${code ?? 'signal'})`);
     });
     proc.on('error', (err) => {

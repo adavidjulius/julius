@@ -89,14 +89,18 @@ export const SETUP_PROVIDERS: readonly ProviderItem[] = [
   },
 ];
 
-/** Read active keys from .env files */
+/** Read active keys from .env files or process.env */
 export function readExistingEnvKey(envVar: string, workspaceDir?: string): string | null {
   if (!envVar) return null;
+  const repoRoot = process.env.JULIUS_REPO_ROOT;
   const candidates = [
     workspaceDir ? resolve(workspaceDir, '.env') : resolve(process.cwd(), '.env'),
     join(homedir(), '.julius', '.env'),
     join(homedir(), '.Julius', '.env'),
+    ...(repoRoot ? [resolve(repoRoot, '.env')] : []),
   ];
+
+  const varNames = envVar === 'NVIDIA_API_KEY' ? ['NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'] : [envVar];
 
   for (const envPath of candidates) {
     if (existsSync(envPath)) {
@@ -105,10 +109,12 @@ export function readExistingEnvKey(envVar: string, workspaceDir?: string): strin
         const lines = content.split(/\r?\n/);
         for (const line of lines) {
           const trimmed = line.trim();
-          if (trimmed.startsWith(`${envVar}=`)) {
-            const raw = trimmed.slice(envVar.length + 1).replace(/^["']|["']$/g, '').trim();
-            if (raw && !raw.includes('YOUR_') && !raw.includes('placeholder')) {
-              return raw;
+          for (const vName of varNames) {
+            if (trimmed.startsWith(`${vName}=`)) {
+              const raw = trimmed.slice(vName.length + 1).replace(/^["']|["']$/g, '').trim();
+              if (raw && !raw.includes('YOUR_') && !raw.includes('placeholder')) {
+                return raw;
+              }
             }
           }
         }
@@ -117,17 +123,30 @@ export function readExistingEnvKey(envVar: string, workspaceDir?: string): strin
       }
     }
   }
+
+  for (const vName of varNames) {
+    const envVal = (process.env[vName] || '').trim();
+    if (envVal && !envVal.includes('YOUR_') && !envVal.includes('placeholder')) {
+      return envVal;
+    }
+  }
   return null;
 }
 
-/** Update or append key to workspace and ~/.julius/.env */
+/** Update or append key to process.env, workspace .env, ~/.julius/.env, and repo .env */
 export function saveEnvKey(envVar: string, value: string, workspaceDir?: string): void {
   if (!envVar) return;
-  const targets = [
+  // Immediately update current Node.js process environment so child IPC spawns inherit it without restart
+  process.env[envVar] = value;
+
+  const repoRoot = process.env.JULIUS_REPO_ROOT;
+  const rawTargets = [
     workspaceDir ? resolve(workspaceDir, '.env') : resolve(process.cwd(), '.env'),
     join(homedir(), '.julius', '.env'),
     join(homedir(), '.Julius', '.env'),
+    ...(repoRoot ? [resolve(repoRoot, '.env')] : []),
   ];
+  const targets = Array.from(new Set(rawTargets));
 
   for (const envPath of targets) {
     try {

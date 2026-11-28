@@ -13,10 +13,10 @@ from pathlib import Path
 import sys
 from typing import Optional, List, Dict, Any, Union
 
-# Auto-reexec into project .venv if available so all dependencies are guaranteed
+# Auto-reexec into project .venv if available and valid (pyvenv.cfg present) so all dependencies are guaranteed
 _venv_dir = Path(__file__).resolve().parent / ".venv"
 _venv_python = _venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-if _venv_python.exists() and Path(sys.executable).resolve() != _venv_python.resolve() and not os.getenv("JULIUS_IN_VENV"):
+if _venv_python.exists() and (_venv_dir / "pyvenv.cfg").exists() and Path(sys.executable).resolve() != _venv_python.resolve() and not os.getenv("JULIUS_IN_VENV"):
     os.environ["JULIUS_IN_VENV"] = "1"
     if os.name == "nt":
         import subprocess as _subproc
@@ -148,30 +148,18 @@ try:
 except Exception:
     pass
 
-# Safely load configuration settings from .env file if available
+# Safely load configuration settings from .env files (highest priority: cwd > ~/.julius > repo root)
 try:
     from dotenv import load_dotenv
-    # Loop over candidate .env configuration paths
     for _env_cand in [
-        # Check for .env file in the current project root directory
-        Path(__file__).resolve().parent / ".env",
-        # Check for .env file in lowercase ~/.julius (POSIX standard) and legacy ~/.Julius
+        Path.cwd() / ".env",
         Path.home() / ".julius" / ".env",
         Path.home() / ".Julius" / ".env",
-        # Check for .env file in the current working directory
-        Path.cwd() / ".env"
+        Path(__file__).resolve().parent / ".env",
     ]:
-        # If candidate .env file exists on disk
         if _env_cand.exists():
-            # Load environment variables and allow overriding defaults
-            load_dotenv(dotenv_path=_env_cand, override=True)
-            # Break search loop
-            break
-    # Run generic dotenv load for any remaining environment variables
-    load_dotenv(override=False)
-# Catch ImportError if dotenv is not present
+            load_dotenv(dotenv_path=_env_cand, override=False)
 except ImportError:
-    # Pass silently
     pass
 
 from src.web_agent import WebAgent

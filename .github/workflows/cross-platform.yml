@@ -44,16 +44,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\install.ps1 -NoBrowser -NoVerify -SkipWizard
+          .\install.ps1 -NoVerify -SkipWizard
 
       - name: Run Native Installer (POSIX on Linux/macOS)
         if: runner.os != 'Windows'
         run: |
-          bash install.sh --no-browser --no-verify --skip-wizard
+          bash install.sh --no-verify --skip-wizard
 
       - name: Verify Universal Python Installer
         run: |
-          python install.py --no-browser --no-verify
+          python install.py --no-verify --skip-wizard
 
       - name: Verify CLI Launcher Help
         run: |

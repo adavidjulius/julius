@@ -1,7 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Box, Text, useInput, useApp } from 'ink';
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import {
   renderGuidedSetupAnsi,
   SETUP_BRAND,
@@ -18,6 +16,15 @@ import {
   getSystemInfo,
   type ProviderItem,
 } from '../utils/setupConfig.js';
+import { readFromClipboard } from '../utils/clipboard.js';
+import { saveLastUsedModel } from '../utils/userPreferences.js';
+
+function sanitizeKeyChunk(raw: string): string {
+  return raw
+    .replace(/\x1b\[20[01]~/g, '')
+    .replace(/\[20[01]~/g, '')
+    .replace(/[\r\n\t\s"']/g, '');
+}
 
 export interface SetupWizardViewProps {
   workspaceDir?: string;
@@ -45,14 +52,11 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
   const [isEditingKey, setIsEditingKey] = useState(false);
   const [keyInput, setKeyInput] = useState('');
   const [keyStatus, setKeyStatus] = useState<KeyCheckStatus>('idle');
+  const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [savedModel, setSavedModel] = useState<string>('nvidia/nemotron-3-ultra-550b-a55b');
+  const isCommittingRef = useRef(false);
 
-  // Step 3 (Installing Browser) State
-  const [installProgress, setInstallProgress] = useState(0);
-  const [installLog, setInstallLog] = useState('Checking Chromium browser sandbox...');
-  const browserSpawned = useRef(false);
-
-  // Step 4 (Verifying) State
+  // Step 3 (Verifying) State
   const [checkStep, setCheckStep] = useState(0);
 
   // Handle window resize
@@ -74,6 +78,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
 
   // Pre-load existing key when provider index changes
   useEffect(() => {
+    setKeyNotice(null);
     const prov = SETUP_PROVIDERS[selectedProviderIdx];
     if (prov && prov.requiresKey) {
       const existing = readExistingEnvKey(prov.envVar, workspaceDir);
@@ -84,55 +89,14 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
         setKeyInput('');
         setKeyStatus('idle');
       }
+    } else {
+      setKeyInput('');
+      setKeyStatus('idle');
+      setIsEditingKey(false);
     }
   }, [selectedProviderIdx, workspaceDir]);
 
-  // Stage 3: Playwright Chromium Installer
-  useEffect(() => {
-    if (stage !== 'installing' || browserSpawned.current) return;
-    browserSpawned.current = true;
-
-    setInstallProgress(15);
-    setInstallLog('Provisioning Chromium browser engine for autonomous web exploration...');
-
-    const py = sysInfo.pyRuntime;
-    const proc = spawn(py, ['-m', 'playwright', 'install', 'chromium'], {
-      cwd: sysInfo.workspace,
-      env: process.env,
-    });
-
-    const progTimer = setInterval(() => {
-      setInstallProgress((p) => {
-        if (p < 85) return p + 5;
-        return p;
-      });
-    }, 400);
-
-    proc.stdout?.on('data', (d) => {
-      const line = d.toString().trim().split('\n').pop();
-      if (line) setInstallLog(line.slice(0, 50));
-    });
-
-    proc.on('close', () => {
-      clearInterval(progTimer);
-      setInstallProgress(100);
-      setInstallLog('Chromium browser sandbox verified.');
-      setTimeout(() => {
-        setStage('verifying');
-      }, 700);
-    });
-
-    proc.on('error', () => {
-      clearInterval(progTimer);
-      setInstallProgress(100);
-      setInstallLog('Browser provision deferred (available anytime via CLI).');
-      setTimeout(() => {
-        setStage('verifying');
-      }, 700);
-    });
-  }, [stage, sysInfo]);
-
-  // Stage 4: Health Diagnostics Sequence
+  // Stage 3: Health Diagnostics Sequence
   useEffect(() => {
     if (stage !== 'verifying') return;
     setCheckStep(1);
@@ -152,42 +116,59 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
   }, [stage]);
 
   // Helper to commit provider key
-  const handleCommitProvider = async () => {
-    const prov = SETUP_PROVIDERS[selectedProviderIdx];
+  const handleCommitProvider = async (provOverride?: ProviderItem) => {
+    if (isCommittingRef.current) return;
+    const prov = provOverride ?? SETUP_PROVIDERS[selectedProviderIdx];
     if (!prov) return;
 
     if (prov.id === 'skip') {
       updateConfigTomlModel('nvidia/nemotron-3-ultra-550b-a55b');
+      saveLastUsedModel('nvidia/nemotron-3-ultra-550b-a55b');
       setSavedModel('nvidia/nemotron-3-ultra-550b-a55b');
-      setStage('installing');
+      setStage('verifying');
       return;
     }
 
     if (prov.id === 'ollama') {
       saveEnvKey('JULIUS_DEFAULT_MODEL', 'ollama', workspaceDir);
       updateConfigTomlModel('ollama');
+      saveLastUsedModel('ollama');
       setSavedModel('ollama');
-      setStage('installing');
+      setStage('verifying');
       return;
     }
 
     if (prov.requiresKey) {
-      if (keyInput.trim()) {
+      const cleanKey = sanitizeKeyChunk(keyInput);
+      if (!cleanKey) {
+        setIsEditingKey(true);
+        setKeyStatus('idle');
+        setKeyNotice(`Please enter or paste your ${prov.envVar} first (or pick Ollama / Skip).`);
+        return;
+      }
+
+      isCommittingRef.current = true;
+      setKeyNotice(null);
+      try {
         setKeyStatus('verifying');
-        const probeRes = await probeApiKey(prov.id, keyInput.trim());
+        const probeRes = await probeApiKey(prov.id, cleanKey);
         setKeyStatus(probeRes === 'invalid' ? 'invalid' : 'valid');
 
-        saveEnvKey(prov.envVar, keyInput.trim(), workspaceDir);
+        saveEnvKey(prov.envVar, cleanKey, workspaceDir);
         if (prov.id === 'nvidia') {
-          saveEnvKey('NVIDIA_NIM_API_KEY', keyInput.trim(), workspaceDir);
+          saveEnvKey('NVIDIA_NIM_API_KEY', cleanKey, workspaceDir);
         } else if (prov.id === 'xai') {
-          saveEnvKey('GROK_API_KEY', keyInput.trim(), workspaceDir);
+          saveEnvKey('GROK_API_KEY', cleanKey, workspaceDir);
         }
         saveEnvKey('JULIUS_DEFAULT_MODEL', prov.id, workspaceDir);
+        updateConfigTomlModel(prov.modelId);
+        saveLastUsedModel(prov.modelId);
+        setSavedModel(prov.modelId);
+        setIsEditingKey(false);
+        setStage('verifying');
+      } finally {
+        isCommittingRef.current = false;
       }
-      updateConfigTomlModel(prov.modelId);
-      setSavedModel(prov.modelId);
-      setStage('installing');
     }
   };
 
@@ -208,16 +189,32 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
     if (stage === 'provider') {
       if (isEditingKey) {
         if (key.return) {
-          setIsEditingKey(false);
           handleCommitProvider();
         } else if (key.escape) {
           setIsEditingKey(false);
+          setKeyNotice(null);
+        } else if (key.ctrl && input.toLowerCase() === 'u') {
+          setKeyInput('');
+          setKeyStatus('idle');
+          setKeyNotice(null);
+        } else if (key.ctrl && input.toLowerCase() === 'v') {
+          const clip = sanitizeKeyChunk(readFromClipboard());
+          if (clip) {
+            setKeyInput((prev) => prev + clip);
+            setKeyStatus('idle');
+            setKeyNotice(null);
+          }
         } else if (key.backspace || key.delete) {
           setKeyInput((prev) => prev.slice(0, -1));
           setKeyStatus('idle');
+          setKeyNotice(null);
         } else if (input && !key.ctrl && !key.meta) {
-          setKeyInput((prev) => prev + input);
-          setKeyStatus('idle');
+          const cleaned = sanitizeKeyChunk(input);
+          if (cleaned) {
+            setKeyInput((prev) => prev + cleaned);
+            setKeyStatus('idle');
+            setKeyNotice(null);
+          }
         }
         return;
       }
@@ -234,20 +231,32 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
           const prov = SETUP_PROVIDERS[target];
           if (prov && prov.requiresKey) {
             setIsEditingKey(true);
-          } else {
-            handleCommitProvider();
+            setKeyNotice(null);
+          } else if (prov) {
+            handleCommitProvider(prov);
           }
+        }
+      } else if (input === 'e' || key.backspace || key.delete) {
+        const prov = SETUP_PROVIDERS[selectedProviderIdx];
+        if (prov && prov.requiresKey) {
+          if (key.backspace || key.delete) {
+            setKeyInput('');
+            setKeyStatus('idle');
+          }
+          setIsEditingKey(true);
+          setKeyNotice(null);
         }
       } else if (key.return) {
         const prov = SETUP_PROVIDERS[selectedProviderIdx];
         if (prov && prov.requiresKey) {
-          if (!keyInput && !isEditingKey) {
+          if (!sanitizeKeyChunk(keyInput)) {
             setIsEditingKey(true);
+            setKeyNotice(null);
           } else {
-            handleCommitProvider();
+            handleCommitProvider(prov);
           }
-        } else {
-          handleCommitProvider();
+        } else if (prov) {
+          handleCommitProvider(prov);
         }
       } else if (key.escape || input === 'q') {
         exit();
@@ -256,16 +265,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
       return;
     }
 
-    // Stage 3: Installing Browser (Allow skipping with 's')
-    if (stage === 'installing') {
-      if (input.toLowerCase() === 's' || key.return) {
-        setInstallProgress(100);
-        setStage('verifying');
-      }
-      return;
-    }
-
-    // Stage 5: Ready
+    // Stage 4: Ready
     if (stage === 'ready') {
       if (key.return) {
         onLaunchApp(savedModel);
@@ -278,7 +278,6 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
 
   // Render ANSI Top Panel using SetupCoderStory
   const headerAnsi = renderGuidedSetupAnsi(stage, tick, {
-    progress: stage === 'installing' ? installProgress : undefined,
     selectedIndex: stage === 'provider' ? selectedProviderIdx : undefined,
     keyStatus: stage === 'provider' ? keyStatus : undefined,
     columns,
@@ -400,31 +399,23 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
                     <Text bold color={SETUP_BRAND.amber}>  [ ⚠ Auth Failed / Saved anyway ]</Text>
                   )}
                 </Box>
+                {keyNotice && (
+                  <Box marginTop={1}>
+                    <Text bold color={SETUP_BRAND.amber}>
+                      ⚠ {keyNotice}
+                    </Text>
+                  </Box>
+                )}
               </Box>
             )}
 
             <Box marginTop={1}>
               <Text bold color={SETUP_BRAND.gold}>
-                {isEditingKey ? 'Press [Enter] to Save Key' : 'Press [Enter] to Confirm & Continue'}
+                {isEditingKey ? 'Press [Enter] to Verify & Save Key' : 'Press [Enter] to Confirm & Continue'}
               </Text>
-              <Text color={SETUP_BRAND.slate}>   •   [Esc] Cancel / Back</Text>
-            </Box>
-          </Box>
-        )}
-
-        {stage === 'installing' && (
-          <Box flexDirection="column">
-            <Box marginBottom={1}>
-              <Text bold color={SETUP_BRAND.cyan}>
-                Provisioning Autonomous Browser Sandbox (Playwright Chromium)...
+              <Text color={SETUP_BRAND.slate}>
+                {isEditingKey ? '   •   [Ctrl+V] Paste   •   [Ctrl+U] Clear   •   [Esc] Back' : '   •   [E] Edit Key   •   [Esc] Exit'}
               </Text>
-            </Box>
-            <Text color={SETUP_BRAND.slate}>Status: {installLog}</Text>
-            <Box marginTop={1}>
-              <Text bold color={SETUP_BRAND.gold}>
-                [S] Skip browser for now
-              </Text>
-              <Text color={SETUP_BRAND.slate}> (You can install anytime via &apos;julius --install-browser&apos;)</Text>
             </Box>
           </Box>
         )}
@@ -440,7 +431,7 @@ export const SetupWizardView: React.FC<SetupWizardViewProps> = ({
               {checkStep >= 1 ? '  ✓ ' : '  ○ '} Python Virtualenv & Core Modules (AgentConfig, WebAgent, Router)
             </Text>
             <Text color={checkStep >= 2 ? SETUP_BRAND.green : SETUP_BRAND.slate}>
-              {checkStep >= 2 ? '  ✓ ' : '  ○ '} CLI Symlink & Command Resolution (/opt/homebrew/bin or ~/.local/bin/julius)
+              {checkStep >= 2 ? '  ✓ ' : '  ○ '} Global &apos;julius&apos; Command & PATH (~/.local/bin or system bin)
             </Text>
             <Text color={checkStep >= 3 ? SETUP_BRAND.green : SETUP_BRAND.slate}>
               {checkStep >= 3 ? '  ✓ ' : '  ○ '} AI Provider Configuration (.env & config.toml onboarding active)

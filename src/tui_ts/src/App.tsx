@@ -24,7 +24,7 @@ import type {
   ShortcutHintsOverride,
 } from './types.js';
 import { DARK_THEME, LIGHT_THEME } from './theme/tokens.js';
-import { AgentBridge } from './bridge/AgentBridge.js';
+import { AgentBridge, isValidPythonCandidate } from './bridge/AgentBridge.js';
 import { sanitizeThought } from './components/ThinkingDot.js';
 import { Composer } from './components/Composer.js';
 import { DroppedAttachmentCard } from './components/DroppedAttachmentCard.js';
@@ -503,23 +503,25 @@ export const App: React.FC<AppProps> = ({
     };
   }, []);
 
-  // Robust Python venv resolution so backend never defaults to system Python lacking dependencies
+  // Robust Python venv resolution so backend never defaults to system Python or a corrupt venv lacking pyvenv.cfg
   const resolvePythonForBridge = (): string | undefined => {
-    if (process.env.JULIUS_PYTHON_EXE && existsSync(process.env.JULIUS_PYTHON_EXE)) {
+    if (process.env.JULIUS_PYTHON_EXE && isValidPythonCandidate(process.env.JULIUS_PYTHON_EXE)) {
       return process.env.JULIUS_PYTHON_EXE;
     }
     const isWin = process.platform === 'win32';
     const venvRel = isWin ? join('.venv', 'Scripts', 'python.exe') : join('.venv', 'bin', 'python');
     const home = homedir() || process.env.HOME || process.env.USERPROFILE || '';
     const candidates = [
+      process.env.JULIUS_REPO_ROOT ? resolve(process.env.JULIUS_REPO_ROOT, venvRel) : '',
+      workspaceDir ? resolve(workspaceDir, venvRel) : '',
       resolve(process.cwd(), venvRel),
       resolve(process.cwd(), 'Julius', venvRel),
-      workspaceDir ? resolve(workspaceDir, venvRel) : '',
+      home ? join(home, '.julius', 'app', venvRel) : '',
       home ? join(home, '.julius', venvRel) : '',
       home ? join(home, '.Julius', venvRel) : '',
     ];
     for (const cand of candidates) {
-      if (cand && existsSync(cand)) {
+      if (cand && isValidPythonCandidate(cand)) {
         return cand;
       }
     }
