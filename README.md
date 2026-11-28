@@ -66,35 +66,29 @@ cd julius
 
 ### 2. Run the Native One-Command Installer
 
-Julius provisions an isolated runtime environment (`.venv/`) and compiles the TypeScript TUI automatically.
+Julius provisions an isolated runtime environment (`.venv/`), compiles the TypeScript TUI, registers `julius` globally in your `PATH`, and launches the interactive setup wizard automatically.
 
 **macOS & Linux:**
 ```bash
 bash install.sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell / CMD):**
 ```powershell
-.\install.ps1
+.\setup.bat
+# Or in PowerShell (bypasses execution policy / Mark-of-the-Web on ZIP downloads):
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-*Alternatively, run the universal cross-platform Python installer:*
+*Alternatively, run `.\setup.bat` (Windows CMD) or the cross-platform Python installer:*
 ```bash
 python install.py
 ```
 
 ### 3. Configure API Credentials
 
-Copy the environment template:
-```bash
-# macOS / Linux
-cp .env.example .env
+During installation, the interactive Setup Wizard (`julius --setup`) prompts for your AI provider and saves your API key locally to `.env` and `~/.julius/.env`. You can also configure `.env` manually:
 
-# Windows (PowerShell)
-Copy-Item .env.example .env
-```
-
-Open `.env` and insert your credentials. Julius defaults to **NVIDIA Build NIM** for free 550B model inference:
 ```env
 # Free API key from https://build.nvidia.com
 NVIDIA_API_KEY=your_api_key_here
@@ -103,11 +97,11 @@ NVIDIA_API_KEY=your_api_key_here
 ### 4. Launch Julius
 
 ```bash
-# Native launcher wrapper
-./julius
+# Launch from any directory (global PATH command)
+julius
 
-# Or directly via Python runner
-python run_agent.py
+# Re-run interactive setup wizard anytime
+julius --setup
 ```
 
 ---

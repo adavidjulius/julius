@@ -20,9 +20,10 @@ const PX_H = SETUP_FRAME_HEIGHT * 2;
 export type SetupStage =
   | "welcome"
   | "provider"
-  | "installing"
   | "verifying"
   | "ready";
+
+export const TOTAL_SETUP_STEPS = 4;
 
 export type KeyCheckStatus = "idle" | "verifying" | "valid" | "invalid";
 
@@ -33,7 +34,7 @@ export interface SetupRenderOptions {
   selectedIndex?: number;
   /** Live API key probe status during the 'provider' stage */
   keyStatus?: KeyCheckStatus;
-  /** Current sub-step label (e.g. "Step 4/7: Provisioning Chromium...") */
+  /** Current sub-step label (e.g. "Step 3/4 · Linking & Health Check") */
   stepLabel?: string;
   /** Elapsed install seconds for telemetry display */
   elapsedSec?: number;
@@ -83,31 +84,20 @@ export const SETUP_STAGES: Record<SetupStage, SetupStageMeta> = {
       "Keys stay strictly local inside .env and ~/.config/julius/config.toml.",
     ],
   },
-  installing: {
-    stage: "installing",
-    stepNumber: 3,
-    title: "Building Your Workspace",
-    accentColor: SETUP_BRAND.cyan,
-    dialogues: [
-      "Spinning up an isolated .venv and installing core orchestration packages...",
-      "Provisioning local Chromium sandbox and compiling the React Ink TUI...",
-      "Almost there — keeping logs clean inside .install.log while I build.",
-    ],
-  },
   verifying: {
     stage: "verifying",
-    stepNumber: 4,
+    stepNumber: 3,
     title: "Linking & Health Check",
     accentColor: SETUP_BRAND.green,
     dialogues: [
-      "Installing JetBrainsMono & Julius fonts into system font library...",
-      "Linking the `julius` command into system PATH (/opt/homebrew/bin or ~/.local/bin)...",
+      "Verifying JetBrainsMono & Julius fonts and workspace configuration...",
+      "Checking global `julius` command resolution in system PATH (~/.local/bin)...",
       "Running final import and runtime diagnostics — checking every green light.",
     ],
   },
   ready: {
     stage: "ready",
-    stepNumber: 5,
+    stepNumber: 4,
     title: "All Systems Go",
     accentColor: SETUP_BRAND.green,
     dialogues: [
@@ -760,68 +750,6 @@ function renderProviderScene(
   }
 }
 
-function renderInstallingScene(
-  pb: PixelBuffer,
-  tick: number,
-  options: SetupRenderOptions,
-): void {
-  const f = tick % FRAMES_PER_STAGE;
-  const progress =
-    options.progress !== undefined
-      ? Math.max(0, Math.min(100, options.progress))
-      : Math.round(((f + 1) / FRAMES_PER_STAGE) * 100);
-
-  // Cozy sip of tea briefly during long downloads (frames 16..20), actively typing otherwise
-  const isSipping = f >= 16 && f <= 20;
-  const isBlink = f === 8;
-
-  const vis: BaseVisual = {
-    headDx: 0,
-    headDy: isSipping ? 0 : f % 6 === 3 ? 1 : 0,
-    eyeMode: isSipping
-      ? "happy"
-      : isBlink
-        ? "closed"
-        : f % 10 < 4
-          ? "left"
-          : f % 10 < 7
-            ? "center"
-            : "right",
-    mouthMode: isSipping ? "sip" : "neutral",
-    screenGlow: f % 2 === 0 ? "bright" : "cyan",
-    hpLed: f % 3 === 0 ? PAL.hpLedBright : PAL.hpLedCyan,
-    bounceL: !isSipping && f % 2 === 0 ? -1 : 0,
-    bounceR: !isSipping && f % 2 === 1 ? -1 : 0,
-    steamStep: Math.floor((f / 2) % 4),
-    showLaptopProgress: progress,
-    mugOnDesk: !isSipping,
-  };
-
-  drawChairAndTorso(pb, vis);
-  drawHead(pb, vis);
-  drawDeskAndProps(pb, vis);
-  drawLaptop(pb, vis);
-
-  if (isSipping) {
-    drawArm(pb, [24, 13], [25, 14], [20, 10], false);
-    drawMug(pb, 17, 9, true, vis.steamStep);
-  }
-
-  // Smooth streaming download data packets falling cleanly along left & right margins
-  const dropA = (f % 8) + 2;
-  const dropB = ((f + 4) % 8) + 2;
-  const dropC = ((f + 2) % 8) + 2;
-
-  pb.set(4, dropA, PAL.packetBright);
-  pb.set(4, Math.max(1, dropA - 1), PAL.packetCyan);
-  pb.set(6, dropB, PAL.packetGold);
-  pb.set(6, Math.max(1, dropB - 1), PAL.packetCyan);
-
-  pb.set(30, dropC, PAL.packetBright);
-  pb.set(30, Math.max(1, dropC - 1), PAL.packetCyan);
-  pb.set(32, dropA, PAL.packetGold);
-}
-
 function renderVerifyingScene(pb: PixelBuffer, tick: number): void {
   const f = tick % FRAMES_PER_STAGE;
   const sweep = f % 12 < 6 ? Math.floor((f % 6) / 2) : 2 - Math.floor(((f % 6)) / 2);
@@ -912,7 +840,7 @@ function renderReadyScene(pb: PixelBuffer, tick: number): void {
 // Public Frame Generators (Drop-In Compatible with React Ink & CityscapeHeader)
 // ---------------------------------------------------------------------------
 
-/** Render a single live frame for any of the 5 setup stages with real-time state reactivity. */
+/** Render a single live frame for any of the 4 setup stages with real-time state reactivity. */
 export function renderSetupFrame(
   stage: SetupStage,
   tick: number,
@@ -925,9 +853,6 @@ export function renderSetupFrame(
       break;
     case "provider":
       renderProviderScene(pb, tick, options);
-      break;
-    case "installing":
-      renderInstallingScene(pb, tick, options);
       break;
     case "verifying":
       renderVerifyingScene(pb, tick);
@@ -952,11 +877,10 @@ export function generateStageFrames(
   return frames;
 }
 
-/** Prebuilt seamless loops for all 5 onboarding scenes (ready for immediate React Ink usage). */
+/** Prebuilt seamless loops for all 4 onboarding scenes (ready for immediate React Ink usage). */
 export const SETUP_FRAMES: Record<SetupStage, Frame[]> = {
   welcome: generateStageFrames("welcome"),
   provider: generateStageFrames("provider"),
-  installing: generateStageFrames("installing"),
   verifying: generateStageFrames("verifying"),
   ready: generateStageFrames("ready"),
 };
@@ -1030,7 +954,7 @@ export function renderGuidedSetupAnsi(
   const meta = SETUP_STAGES[stage] ?? SETUP_STAGES.welcome;
   const spinner = BRAILLE_SPINNER[tick % BRAILLE_SPINNER.length] ?? "⠋";
   const dialogue = meta.dialogues[Math.floor(tick / 10) % meta.dialogues.length] ?? meta.dialogues[0] ?? "";
-  const stepLabel = options.stepLabel ?? `Step ${meta.stepNumber}/5 · ${meta.title}`;
+  const stepLabel = options.stepLabel ?? `Step ${meta.stepNumber}/${TOTAL_SETUP_STEPS} · ${meta.title}`;
   const elapsed = options.elapsedSec !== undefined ? ` · ${options.elapsedSec}s` : "";
 
   const osLabel =
@@ -1082,7 +1006,7 @@ export function renderGuidedSetupAnsi(
   const rightPanel: string[] = [
     "",
     `${ANSI_BOLD}${green}  ▄ █  █ █   █ █ █ ▄▄▄${ANSI_RESET}   ${gold}Setup Wizard${ANSI_RESET}`,
-    `${ANSI_BOLD}${green}▄▄█ █▄▄█ █▄▄ █ █▄█ ▄▄█${ANSI_RESET}   ${slate}Step ${meta.stepNumber} of 5${ANSI_RESET}`,
+    `${ANSI_BOLD}${green}▄▄█ █▄▄█ █▄▄ █ █▄█ ▄▄█${ANSI_RESET}   ${slate}Step ${meta.stepNumber} of ${TOTAL_SETUP_STEPS}${ANSI_RESET}`,
     "",
     `${gold}╭── Julius AI Setup Assistant ${"─".repeat(Math.max(1, boxInner - 28))}╮${ANSI_RESET}`,
     `${gold}│${ANSI_RESET} ${cyan}${spinner}${ANSI_RESET} ${ANSI_BOLD}${text}${padText(stepLabel + elapsed, boxInner - 3)}${ANSI_RESET} ${gold}│${ANSI_RESET}`,

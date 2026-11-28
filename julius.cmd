@@ -10,7 +10,11 @@ if exist "%USERPROFILE%\.julius\runtime\node\node.exe" (
     set "PATH=%USERPROFILE%\.julius\runtime\node;%USERPROFILE%\.julius\runtime\bin;%PATH%"
 )
 if exist "%SCRIPT_DIR%.venv\Scripts\python.exe" (
-    set "PYTHON_BIN=%SCRIPT_DIR%.venv\Scripts\python.exe"
+    if exist "%SCRIPT_DIR%.venv\pyvenv.cfg" (
+        set "PYTHON_BIN=%SCRIPT_DIR%.venv\Scripts\python.exe"
+    ) else (
+        set "PYTHON_BIN=python"
+    )
 ) else if defined VIRTUAL_ENV (
     if exist "%VIRTUAL_ENV%\Scripts\python.exe" (
         set "PYTHON_BIN=%VIRTUAL_ENV%\Scripts\python.exe"

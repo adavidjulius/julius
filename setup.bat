@@ -1,7 +1,7 @@
 @echo off
 :: Julius Agent — Windows Quick Installer (double-click or run from CMD)
 :: Automatically bypasses PowerShell execution policy restrictions.
-:: Usage: setup.bat [/NoBrowser] [/NoVerify] [/SkipWizard] [-NoBrowser] [-PythonPath ...]
+:: Usage: setup.bat [/NoVerify] [/SkipWizard] [-NoVerify] [-SkipWizard] [-PythonPath ...]
 setlocal
 
 set "SCRIPT_DIR=%~dp0"
@@ -12,8 +12,6 @@ set "PS_ARGS=-NoProfile -ExecutionPolicy Bypass -File "%PS1%""
 
 :parse
 if "%~1"=="" goto run_ps
-if /I "%~1"=="/NoBrowser"  ( set "PS_ARGS=%PS_ARGS% -NoBrowser"  & shift & goto parse )
-if /I "%~1"=="-NoBrowser"  ( set "PS_ARGS=%PS_ARGS% -NoBrowser"  & shift & goto parse )
 if /I "%~1"=="/NoVerify"   ( set "PS_ARGS=%PS_ARGS% -NoVerify"   & shift & goto parse )
 if /I "%~1"=="-NoVerify"   ( set "PS_ARGS=%PS_ARGS% -NoVerify"   & shift & goto parse )
 if /I "%~1"=="/SkipWizard" ( set "PS_ARGS=%PS_ARGS% -SkipWizard" & shift & goto parse )
@@ -32,9 +30,10 @@ if %ERRORLEVEL%==0 (
 )
 
 echo [Julius] Launching installer with execution policy bypass...
-echo [Julius] Running: %PS_EXE% %PS_ARGS%
+echo [Julius] Unblocking PowerShell scripts and running: %PS_EXE% %PS_ARGS%
 echo.
 
+%PS_EXE% -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%SCRIPT_DIR%' -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 %PS_EXE% %PS_ARGS%
 set "EXIT_CODE=%ERRORLEVEL%"
 

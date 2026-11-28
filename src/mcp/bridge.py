@@ -66,7 +66,13 @@ class MCPBridge:
         Returns:
             List of tool names available on the server.
         """
-        params = StdioServerParameters(command=self.command[0], args=self.command[1:])
+        import os
+        import shutil
+        raw_bin = self.command[0]
+        resolved_bin = shutil.which(raw_bin) or raw_bin
+        if os.name == 'nt' and raw_bin in ('npx', 'npm', 'pnpm', 'yarn', 'tsx') and not resolved_bin.lower().endswith(('.cmd', '.bat', '.exe')):
+            resolved_bin = shutil.which(f'{raw_bin}.cmd') or f'{raw_bin}.cmd'
+        params = StdioServerParameters(command=resolved_bin, args=self.command[1:], env=os.environ.copy())
         self._context = stdio_client(params)
         read_stream, write_stream = await self._context.__aenter__()
         self._session = ClientSession(read_stream, write_stream)

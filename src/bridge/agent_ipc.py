@@ -27,28 +27,17 @@ if _REPO_ROOT not in sys.path:
 # Find the absolute root path of the project
 PROJECT_ROOT = Path(_REPO_ROOT)
 
-# Start a protected try-block to safely load environment variables from .env files
+# Load configuration settings from .env files (highest precedence: ~/.julius/.env > ~/.Julius/.env > PROJECT_ROOT/.env)
 try:
     from dotenv import load_dotenv
-    # Load configuration settings strictly from repo root and ~/.julius (or legacy ~/.Julius), never assuming cwd is repo
     for _env_path in [
-        # Check for .env file in the project root directory
-        PROJECT_ROOT / ".env",
-        # Check for .env files in user home folder (lowercase first for Linux consistency)
         Path.home() / ".julius" / ".env",
         Path.home() / ".Julius" / ".env",
+        PROJECT_ROOT / ".env",
     ]:
-        # If the candidate .env file exists on the filesystem
         if _env_path.exists():
-            # Load the environment variables from this file and allow overriding
-            load_dotenv(dotenv_path=_env_path, override=True)
-            # Stop searching further since we already found and loaded a valid .env file
-            break
-    # Perform a general dotenv load for any remaining standard environment variables
-    load_dotenv(override=False)
-# Catch ImportError gracefully if python-dotenv is not installed in the environment
+            load_dotenv(dotenv_path=_env_path, override=False)
 except ImportError:
-    # Do nothing and continue execution without crashing if dotenv is missing
     pass
 
 # Save the original standard output stream into a private variable for our JSON protocol
@@ -198,11 +187,29 @@ class AgentIPCServer:
         self.accept_mode_allowed: bool = bool(accept_mode)
         # Store the workspace directory path where the user wants Julius to operate (canonical absolute path)
         self.workspace_dir = str(Path(workspace_dir or ".").resolve())
+        # Ensure workspace .env and ~/.julius/.env keys (including keys saved by SetupWizardView) are loaded into os.environ
+        try:
+            from dotenv import load_dotenv
+            for _env_cand in [
+                Path(self.workspace_dir) / ".env",
+                Path.home() / ".julius" / ".env",
+                Path.home() / ".Julius" / ".env",
+                PROJECT_ROOT / ".env",
+            ]:
+                if _env_cand.exists():
+                    load_dotenv(dotenv_path=_env_cand, override=False)
+        except Exception:
+            pass
+        try:
+            from src.settings import get_settings
+            get_settings(self.workspace_dir, refresh=True)
+        except Exception:
+            pass
         # Load the user's saved application configuration from disk
         self.app_config = load_config()
         # Determine active model using initial argument, config preference, or system default
         self.active_model = initial_model or self.app_config.model or get_default_provider()
-        if not self.active_model or self.active_model.lower() in ("ollama", "local", "llama", "default", "nvidia"):
+        if not self.active_model or self.active_model.lower() in ("default", "nvidia"):
             self.active_model = "nvidia/nemotron-3-ultra-550b-a55b"
 
         # Initialize the configuration object for WebAgent with safe operational defaults:
@@ -354,53 +361,76 @@ class AgentIPCServer:
                 changed = True
         tasks = []
 
-        async def _probe_connector(cid: str, prov_spec: Dict[str, Any], models_url: str, display_name: str, is_local: bool) -> None:
+        async def _probe_connector(cid: str, prov_spec: Dict[str, Any], candidate_urls: List[str], display_name: str, is_local: bool) -> None:
             nonlocal changed
+            from src.agent_config import read_dotenv_value
             headers: Dict[str, str] = {}
             api_key_env = str(prov_spec.get("api_key_env") or "").strip()
             if api_key_env:
-                key = os.getenv(api_key_env, "")
+                key = os.getenv(api_key_env, "") or read_dotenv_value(api_key_env)
                 if key:
                     headers["x-api-key"] = key
                     headers["authorization"] = f"Bearer {key}"
+            loc_tag = "local" if is_local else "remote"
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-                    async with session.get(models_url, headers=headers) as resp:
-                        if resp.status != 200:
-                            self._connector_live_status[cid] = False
-                            if self._connector_probed_models.get(cid):
-                                self._connector_probed_models[cid] = []
-                                changed = True
-                            return
-                        data = await resp.json()
-                        self._connector_live_status[cid] = True
-                        discovered: List[Dict[str, str]] = []
-                        loc_tag = "local" if is_local else "remote"
-                        raw_items = []
-                        if isinstance(data, dict):
-                            if isinstance(data.get("data"), list):
-                                raw_items = data["data"]
-                            elif isinstance(data.get("models"), list):
-                                raw_items = data["models"]
-                        elif isinstance(data, list):
-                            raw_items = data
-                        seen: set[str] = set()
-                        for item in raw_items:
-                            if not isinstance(item, dict):
-                                continue
-                            mid = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
-                            if not mid or mid in seen:
-                                continue
-                            seen.add(mid)
-                            m_label = str(item.get("name") or item.get("description") or mid)
-                            discovered.append({
-                                "id": mid,
-                                "name": m_label,
-                                "desc": f"{display_name} · Linked ({loc_tag})",
-                            })
-                        if self._connector_probed_models.get(cid) != discovered:
-                            self._connector_probed_models[cid] = discovered
-                            changed = True
+                    for probe_url in candidate_urls:
+                        try:
+                            async with session.get(probe_url, headers=headers) as resp:
+                                if resp.status != 200:
+                                    continue
+                                self._connector_live_status[cid] = True
+                                try:
+                                    data = await resp.json()
+                                except Exception:
+                                    data = {}
+                                discovered: List[Dict[str, str]] = []
+                                raw_items = []
+                                if isinstance(data, dict):
+                                    if isinstance(data.get("data"), list):
+                                        raw_items = data["data"]
+                                    elif isinstance(data.get("models"), list):
+                                        raw_items = data["models"]
+                                elif isinstance(data, list):
+                                    raw_items = data
+                                seen: set[str] = set()
+                                for item in raw_items:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    mid = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+                                    if not mid or mid in seen:
+                                        continue
+                                    seen.add(mid)
+                                    m_label = str(item.get("name") or item.get("description") or mid)
+                                    discovered.append({
+                                        "id": mid,
+                                        "name": m_label,
+                                        "desc": f"{display_name} · Linked ({loc_tag})",
+                                    })
+                                if not discovered:
+                                    for item in prov_spec.get("models") or []:
+                                        if not isinstance(item, dict):
+                                            continue
+                                        mid = str(item.get("id") or "").strip()
+                                        if not mid or mid in seen:
+                                            continue
+                                        seen.add(mid)
+                                        m_label = str(item.get("name") or item.get("description") or mid)
+                                        discovered.append({
+                                            "id": mid,
+                                            "name": m_label,
+                                            "desc": f"{display_name} · Linked ({loc_tag})",
+                                        })
+                                if self._connector_probed_models.get(cid) != discovered:
+                                    self._connector_probed_models[cid] = discovered
+                                    changed = True
+                                return
+                        except Exception:
+                            continue
+                self._connector_live_status[cid] = False
+                if self._connector_probed_models.get(cid):
+                    self._connector_probed_models[cid] = []
+                    changed = True
             except Exception:
                 self._connector_live_status[cid] = False
                 if self._connector_probed_models.get(cid):
@@ -440,6 +470,7 @@ class AgentIPCServer:
                     changed = True
                 return
 
+        from urllib.parse import urlparse as _urlparse
         tasks.append(_probe_ollama())
         for cid, rec in installed.items():
             manifest = rec.get("manifest") or {}
@@ -457,9 +488,16 @@ class AgentIPCServer:
                     models_url = f"{endpoint}/{models_ep.lstrip('/')}"
             else:
                 continue
+            parsed_ep = _urlparse(models_url)
+            origin = f"{parsed_ep.scheme}://{parsed_ep.netloc}" if parsed_ep.scheme and parsed_ep.netloc else ""
+            candidate_urls = [models_url]
+            if origin:
+                for extra_ep in (f"{origin}/v1/models", f"{origin}/health"):
+                    if extra_ep not in candidate_urls:
+                        candidate_urls.append(extra_ep)
             display_name = str(manifest.get("display_name") or cid)
             is_local = is_loopback_endpoint(models_url)
-            tasks.append(_probe_connector(cid, prov_spec, models_url, display_name, is_local))
+            tasks.append(_probe_connector(cid, prov_spec, candidate_urls, display_name, is_local))
 
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -477,13 +515,11 @@ class AgentIPCServer:
         models_list: List[Dict[str, str]] = []
         probed_cache: Dict[str, List[Dict[str, str]]] = getattr(self, "_connector_probed_models", {})
 
-        # 1. Include ONLY active/reachable linked provider connectors with dynamically fetched models
+        # 1. Include enabled linked provider connectors (live-probed models merged with manifest declarations)
         try:
             installed = load_installed_connectors(enabled_only=True)
             live_status: Dict[str, bool] = getattr(self, "_connector_live_status", {})
             for cid, rec in sorted(installed.items()):
-                if not live_status.get(cid, False):
-                    continue
                 manifest = rec.get("manifest") or {}
                 prov_spec = normalize_provider_spec(manifest)
                 if not prov_spec:
@@ -491,11 +527,21 @@ class AgentIPCServer:
                 endpoint = str(prov_spec.get("endpoint") or "").strip()
                 display_name = str(manifest.get("display_name") or rec.get("display_name") or cid)
                 location = "local" if is_loopback_endpoint(endpoint) else "remote"
+                is_live = live_status.get(cid)
+                has_lifecycle = bool(isinstance(prov_spec.get("lifecycle"), dict) and prov_spec["lifecycle"].get("start_command"))
+                if is_live is False and not has_lifecycle and not probed_cache.get(cid) and not prov_spec.get("models"):
+                    continue
 
+                status_note = location if is_live is True else (f"{location}, auto-start" if has_lifecycle else location)
                 live_models = list(probed_cache.get(cid, []))
-                seen_ids: set[str] = set()
+                declared_models = [m for m in (prov_spec.get("models") or []) if isinstance(m, dict)]
+                default_mid = str(prov_spec.get("default_model") or "").strip()
+                combined_items: List[Dict[str, Any]] = list(live_models) + declared_models
+                if default_mid and not any(str(m.get("id") or "").strip() == default_mid for m in combined_items):
+                    combined_items.append({"id": default_mid, "name": default_mid})
 
-                for m_item in live_models:
+                seen_ids: set[str] = set()
+                for m_item in combined_items:
                     if not isinstance(m_item, dict):
                         continue
                     raw_id = str(m_item.get("id") or "").strip()
@@ -507,7 +553,7 @@ class AgentIPCServer:
                     models_list.append({
                         "id": full_id,
                         "name": m_name,
-                        "desc": f"{display_name} · Linked ({location})",
+                        "desc": f"{display_name} · Linked ({status_note})",
                         "source": "connector",
                         "location": location,
                         "connector_id": cid,
@@ -558,6 +604,9 @@ class AgentIPCServer:
         elif action == "reload_connectors":
             if self.agent and hasattr(self.agent, "executor") and self.agent.executor:
                 self.agent.executor._close_connectors()
+            client_obj = getattr(self.agent, "client", None) if self.agent else None
+            if client_obj and hasattr(client_obj, "close_stale_lifecycles"):
+                client_obj.close_stale_lifecycles()
             if hasattr(self, "_connector_probed_models"):
                 self._connector_probed_models.clear()
             if hasattr(self, "_connector_live_status"):

@@ -183,6 +183,30 @@ def get_connectors_root() -> Path:
     return (Path.home() / ".julius" / "connectors").resolve()
 
 
+def read_dotenv_value(key: str) -> str:
+    """Read a key from ~/.julius/.env without requiring a process restart."""
+    if not key:
+        return ""
+    julius_home = Path(os.getenv("JULIUS_HOME", "").strip() or (Path.home() / ".julius")).expanduser()
+    env_file = julius_home / ".env"
+    if not env_file.is_file():
+        return ""
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                val = v.strip()
+                if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                    val = val[1:-1]
+                return val
+    except OSError:
+        return ""
+    return ""
+
+
 def is_loopback_endpoint(endpoint: str) -> bool:
     """Return True when endpoint points strictly to loopback (localhost/127.0.0.0/8/::1/::ffff:127.x)."""
     import ipaddress
@@ -312,6 +336,24 @@ def normalize_provider_spec(manifest: dict[str, Any]) -> Optional[dict[str, Any]
     if not isinstance(models_list, list):
         models_list = manifest.get("models") if isinstance(manifest.get("models"), list) else []
 
+    raw_lifecycle = raw_spec.get("lifecycle")
+    if not isinstance(raw_lifecycle, dict):
+        raw_lifecycle = manifest.get("lifecycle")
+    lifecycle: dict[str, Any] | None = None
+    if isinstance(raw_lifecycle, dict):
+        lc_out: dict[str, Any] = {}
+        start_cmd = raw_lifecycle.get("start_command")
+        if isinstance(start_cmd, list) and start_cmd:
+            lc_out["start_command"] = [str(x) for x in start_cmd]
+        stop_cmd = raw_lifecycle.get("stop_command")
+        if isinstance(stop_cmd, list) and stop_cmd:
+            lc_out["stop_command"] = [str(x) for x in stop_cmd]
+        health_ms = raw_lifecycle.get("health_timeout_ms")
+        if isinstance(health_ms, (int, float)) and health_ms > 0:
+            lc_out["health_timeout_ms"] = int(health_ms)
+        if lc_out:
+            lifecycle = lc_out
+
     return {
         "protocol": str(raw_spec.get("protocol") or manifest.get("protocol") or "openai-compat").strip().lower(),
         "endpoint": endpoint_url,
@@ -319,6 +361,7 @@ def normalize_provider_spec(manifest: dict[str, Any]) -> Optional[dict[str, Any]
         "default_model": str(raw_spec.get("default_model") or manifest.get("default_model") or "").strip(),
         "api_key_env": str(raw_spec.get("api_key_env") or manifest.get("api_key_env") or "").strip(),
         "models": models_list,
+        "lifecycle": lifecycle,
     }
 
 

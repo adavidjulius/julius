@@ -198,11 +198,11 @@ function resolveExecutableInPath(cmd: string, cwd: string): boolean {
   return false;
 }
 
-function resolveTsxEsmLoader(pkgDir: string): string | null {
+function resolveTsxCli(pkgDir: string): string | null {
   const candidates = [
-    path.join(pkgDir, "node_modules/tsx/dist/esm/index.mjs"),
-    path.resolve(REPO_ROOT, "src/tui_ts/node_modules/tsx/dist/esm/index.mjs"),
-    path.resolve(process.cwd(), "src/tui_ts/node_modules/tsx/dist/esm/index.mjs"),
+    path.join(pkgDir, "node_modules/tsx/dist/cli.mjs"),
+    path.resolve(REPO_ROOT, "src/tui_ts/node_modules/tsx/dist/cli.mjs"),
+    path.resolve(process.cwd(), "src/tui_ts/node_modules/tsx/dist/cli.mjs"),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
@@ -210,15 +210,63 @@ function resolveTsxEsmLoader(pkgDir: string): string | null {
   return null;
 }
 
+function resolveTsxEsmLoader(pkgDir: string): string | null {
+  const candidates = [
+    path.join(pkgDir, "node_modules/tsx/dist/esm/index.mjs"),
+    path.resolve(REPO_ROOT, "src/tui_ts/node_modules/tsx/dist/esm/index.mjs"),
+    path.resolve(process.cwd(), "src/tui_ts/node_modules/tsx/dist/esm/index.mjs"),
+  ];
+  for (const c of candidates) {
+    if (existsOrNot(c)) return c;
+  }
+  return null;
+}
+
+function existsOrNot(p: string): boolean {
+  return fs.existsSync(p);
+}
+
+function resolvePythonBin(rawBin: string, pkgDir: string): string {
+  const envPy = process.env.JULIUS_PYTHON_EXE;
+  if (envPy && fs.existsSync(envPy)) return envPy;
+  const venvRel = process.platform === "win32" ? ".venv/Scripts/python.exe" : ".venv/bin/python";
+  const candidates = [
+    path.join(pkgDir, venvRel),
+    path.resolve(REPO_ROOT, venvRel),
+    path.resolve(process.cwd(), venvRel),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return rawBin;
+}
+
 function buildWorkerCommand(
   rawCmd: string[],
   pkgDir: string,
-): { bin: string; args: string[] } {
+): { bin: string; args: string[]; useShell: boolean } {
   const [rawBin, ...rest] = rawCmd;
+  if (rawBin === "tsx") {
+    const cli = resolveTsxCli(pkgDir);
+    if (cli) {
+      return {
+        bin: process.execPath,
+        args: [cli, ...rest],
+        useShell: false,
+      };
+    }
+  }
+  if (rawBin === "python" || rawBin === "python3") {
+    return {
+      bin: resolvePythonBin(rawBin, pkgDir),
+      args: rest,
+      useShell: false,
+    };
+  }
   const bin = resolveWindowsCmd(rawBin);
   if (
     (rawBin === "node" || rawBin === process.execPath) &&
-    rest.some((a) => a.endsWith(".ts")) &&
+    rest.some((a) => a.endsWith(".ts") || a.endsWith(".mts")) &&
     !rest.some((a) => a.includes("tsx"))
   ) {
     const loader = resolveTsxEsmLoader(pkgDir);
@@ -226,12 +274,15 @@ function buildWorkerCommand(
       return {
         bin: rawBin === "node" ? process.execPath : bin,
         args: ["--import", loader, ...rest],
+        useShell: false,
       };
     }
   }
+  const resolvedBin = rawBin === "node" ? process.execPath : bin;
   return {
-    bin: rawBin === "node" ? process.execPath : bin,
+    bin: resolvedBin,
     args: rest,
+    useShell: process.platform === "win32" && /\.(cmd|bat)$/i.test(resolvedBin),
   };
 }
 
@@ -545,11 +596,12 @@ async function testWorker(
     const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
     execFileSync(npmBin, ["install", "--omit=dev", "--no-audit", "--no-fund"], {
       cwd: pkgDir,
+      shell: process.platform === "win32",
       stdio: "pipe",
     });
   }
 
-  const { bin, args } = buildWorkerCommand(rawCmd, pkgDir);
+  const { bin, args, useShell } = buildWorkerCommand(rawCmd, pkgDir);
   const declaredTools: string[] = (manifest.capabilities.tools ?? []).map(
     (t: { name: string }) => t.name,
   );
@@ -558,7 +610,7 @@ async function testWorker(
     const child = spawn(bin, args, {
       cwd: pkgDir,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
+      shell: useShell,
       windowsHide: true,
     });
 
@@ -643,7 +695,7 @@ async function testWorker(
       fail(`Worker spawn error: ${err.message}`);
     });
 
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -769,11 +821,11 @@ async function testMcp(
   }
 
   return await new Promise((resolvePromise, rejectPromise) => {
-    const { bin, args } = buildWorkerCommand(resolvedCmd, pkgDir);
+    const { bin, args, useShell } = buildWorkerCommand(resolvedCmd, pkgDir);
     const child = spawn(bin, args, {
       cwd: pkgDir,
       stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
+      shell: useShell,
       windowsHide: true,
     });
 
@@ -925,7 +977,7 @@ async function testMcp(
     });
 
     child.on("error", (err) => fail(`MCP spawn error: ${err.message}`));
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (!settled) {
         fail(
           `MCP server exited (${String(code)}) ${gotInit ? "before tools/list" : "before initialize"}${stderrBuf ? `. stderr: ${stderrBuf.trim()}` : ""}`,

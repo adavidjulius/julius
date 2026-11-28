@@ -106,43 +106,54 @@ function parseJsonSafe(raw: string): Record<string, unknown> | null {
 function collectSourceFiles(
   rootDir: string,
   maxDepth = 4,
-  maxFiles = 55,
+  maxFiles = 120,
 ): string[] {
   const collected: string[] = [];
+  const priorityDirs = new Set(["src", "server", "app", "lib", "api", "routes", "handlers", "bin"]);
+  const lowPriorityDirs = new Set(["public", "docs", "test", "tests", "examples", "fixtures", "assets", "scripts"]);
 
-  function walk(dir: string, depth: number): void {
-    if (depth > maxDepth || collected.length >= maxFiles) return;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  while (queue.length > 0 && collected.length < maxFiles) {
+    const item = queue.shift()!;
+    if (item.depth > maxDepth) continue;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = fs.readdirSync(item.dir, { withFileTypes: true });
     } catch {
-      return;
+      continue;
     }
+
+    const dirs: string[] = [];
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (collected.length >= maxFiles) break;
       if (SKIP_DIRS.has(entry.name)) continue;
-      const fullPath = path.join(dir, entry.name);
+      const fullPath = path.join(item.dir, entry.name);
       if (entry.isFile() && entry.name === ".env.example") {
         collected.push(fullPath);
         continue;
       }
       if (entry.name.startsWith(".")) continue;
       if (entry.isDirectory()) {
-        walk(fullPath, depth + 1);
+        dirs.push(entry.name);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
-        if (
-          CODE_EXTENSIONS.has(ext) ||
-          entry.name === "Dockerfile"
-        ) {
+        if (CODE_EXTENSIONS.has(ext) || entry.name === "Dockerfile") {
           collected.push(fullPath);
         }
       }
     }
+
+    dirs.sort((a, b) => {
+      const pa = priorityDirs.has(a) ? 0 : lowPriorityDirs.has(a) ? 2 : 1;
+      const pb = priorityDirs.has(b) ? 0 : lowPriorityDirs.has(b) ? 2 : 1;
+      return pa !== pb ? pa - pb : a.localeCompare(b);
+    });
+    for (const d of dirs) {
+      queue.push({ dir: path.join(item.dir, d), depth: item.depth + 1 });
+    }
   }
 
-  walk(rootDir, 0);
   return collected;
 }
 

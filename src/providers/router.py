@@ -19,9 +19,14 @@ import logging
 import os
 import random
 import re
+import shutil
+import socket
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 import yaml
 try:
@@ -230,6 +235,7 @@ class LLMRouter:
         self.pricing = PricingCatalog()
         self._providers: Dict[str, LLMProvider] = {}
         self._linked_versions: Dict[str, str] = {}
+        self._lifecycle_procs: Dict[str, subprocess.Popen] = {}
         self._circuit_breakers: Dict[str, CircuitBreaker] = {}
         self.fallback_listener: Optional[Callable[[str, str, str], None]] = None
         self.status_listener: Optional[Callable[[str], None]] = None
@@ -252,6 +258,162 @@ class LLMRouter:
             failure_threshold=self.settings.providers.circuit_breaker_threshold,
             cooldown_seconds=self.settings.providers.circuit_breaker_cooldown,
         )
+
+    @staticmethod
+    def _is_endpoint_reachable(endpoint: str, timeout: float = 0.4) -> bool:
+        """Check whether an HTTP(S) endpoint's TCP socket is accepting connections."""
+        try:
+            parsed = urlparse(endpoint)
+            host = parsed.hostname
+            if not host:
+                return False
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _build_lifecycle_cmd_and_env(start_cmd: List[str], install_dir: str) -> tuple[List[str], Dict[str, str]]:
+        """Resolve connector lifecycle argv (handling Windows .cmd shims and venv python) and env."""
+        raw_bin = str(start_cmd[0])
+        rest: List[str] = []
+        for tok in start_cmd[1:]:
+            tok_s = str(tok)
+            if install_dir and not tok_s.startswith("-"):
+                cand = Path(install_dir) / tok_s
+                if cand.exists():
+                    tok_s = str(cand.resolve())
+            rest.append(tok_s)
+
+        env = os.environ.copy()
+        julius_home = Path(os.getenv("JULIUS_HOME", "").strip() or (Path.home() / ".julius")).expanduser()
+        env_file = julius_home / ".env"
+        if env_file.is_file():
+            try:
+                for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                        v = v[1:-1]
+                    if k and k not in env:
+                        env[k] = v
+            except OSError:
+                pass
+
+        if raw_bin in ("python", "python3"):
+            argv = [sys.executable, *rest]
+        elif raw_bin == "node":
+            node_exe = shutil.which("node", path=env.get("PATH")) or "node"
+            argv = [node_exe, *rest]
+        elif os.name == "nt" and raw_bin in ("npm", "npx", "pnpm", "yarn", "tsx"):
+            shim = shutil.which(f"{raw_bin}.cmd", path=env.get("PATH")) or shutil.which(raw_bin, path=env.get("PATH")) or f"{raw_bin}.cmd"
+            if shim.lower().endswith((".cmd", ".bat")):
+                argv = ["cmd.exe", "/d", "/s", "/c", shim, *rest]
+            else:
+                argv = [shim, *rest]
+        else:
+            resolved = shutil.which(raw_bin, path=env.get("PATH")) or raw_bin
+            if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat")):
+                argv = ["cmd.exe", "/d", "/s", "/c", resolved, *rest]
+            else:
+                argv = [resolved, *rest]
+        return argv, env
+
+    def _ensure_connector_lifecycle(self, connector_id: str, rec: Dict[str, Any], prov_spec: Dict[str, Any], is_local: bool) -> None:
+        """Start declared lifecycle.start_command for local connectors if endpoint is offline."""
+        if not is_local:
+            return
+        lifecycle = prov_spec.get("lifecycle")
+        if not isinstance(lifecycle, dict):
+            return
+        start_cmd = lifecycle.get("start_command")
+        if not isinstance(start_cmd, list) or not start_cmd:
+            return
+        endpoint = str(prov_spec.get("endpoint") or "").strip()
+        if not endpoint:
+            return
+
+        if self._is_endpoint_reachable(endpoint):
+            return
+
+        existing = self._lifecycle_procs.get(connector_id)
+        if existing is not None and existing.poll() is None:
+            timeout_s = max(2.0, min(30.0, float(lifecycle.get("health_timeout_ms") or 10000) / 1000.0))
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if self._is_endpoint_reachable(endpoint) or existing.poll() is not None:
+                    break
+                time.sleep(0.15)
+            return
+
+        install_dir = str(rec.get("install_dir") or "").strip()
+        cwd = install_dir if install_dir and Path(install_dir).is_dir() else None
+        argv, env = self._build_lifecycle_cmd_and_env(start_cmd, install_dir)
+        log_dir = Path(os.getenv("JULIUS_HOME", "").strip() or (Path.home() / ".julius")).expanduser() / "logs"
+        log_handle = None
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_handle = open(log_dir / f"connector_{connector_id}.log", "ab")
+        except OSError:
+            log_handle = None
+
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": cwd,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_handle if log_handle is not None else subprocess.DEVNULL,
+            "stderr": subprocess.STDOUT if log_handle is not None else subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        try:
+            proc = subprocess.Popen(argv, **popen_kwargs)
+            self._lifecycle_procs[connector_id] = proc
+        except OSError as exc:
+            logger.warning("Failed to start lifecycle service for connector '%s': %s", connector_id, exc)
+            return
+        finally:
+            if log_handle is not None:
+                try:
+                    log_handle.close()
+                except OSError:
+                    pass
+
+        timeout_s = max(2.0, min(30.0, float(lifecycle.get("health_timeout_ms") or 10000) / 1000.0))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._is_endpoint_reachable(endpoint):
+                return
+            if proc.poll() is not None:
+                logger.warning("Lifecycle process for connector '%s' exited early with code %s", connector_id, proc.returncode)
+                return
+            time.sleep(0.15)
+
+    def close_stale_lifecycles(self) -> None:
+        """Terminate lifecycle child processes for connectors that were removed or disabled."""
+        if not self._lifecycle_procs:
+            return
+        from src.agent_config import load_installed_connectors
+        installed = load_installed_connectors(enabled_only=True)
+        for cid in list(self._lifecycle_procs.keys()):
+            if cid not in installed:
+                proc = self._lifecycle_procs.pop(cid, None)
+                if proc and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
 
     def _get_or_build_linked_provider(self, connector_id: str) -> Optional[LLMProvider]:
         """Resolve an installed, SHA-256 verified provider connector dynamically."""
@@ -285,6 +447,11 @@ class LLMRouter:
             )
 
         if provider_key in self._providers and self._linked_versions.get(provider_key) == version_sig:
+            cached_manifest = rec.get("manifest") or {}
+            cached_spec = normalize_provider_spec(cached_manifest)
+            if isinstance(cached_spec, dict):
+                cached_ep = str(cached_spec.get("endpoint") or "").strip()
+                self._ensure_connector_lifecycle(connector_id, rec, cached_spec, is_loopback_endpoint(cached_ep))
             return self._providers[provider_key]
 
         manifest = rec.get("manifest") or {}
@@ -316,14 +483,17 @@ class LLMRouter:
                 message=f"Linked provider '{connector_id}' lacks loopback/network permission.",
             )
 
+        self._ensure_connector_lifecycle(connector_id, rec, prov_spec, is_local)
+
         api_key = ""
         api_key_env = str(prov_spec.get("api_key_env") or "").strip()
         if api_key_env:
             from src.security.secrets import get_secrets_manager
+            from src.agent_config import read_dotenv_value
             sec_mgr = get_secrets_manager()
-            api_key = os.getenv(api_key_env) or sec_mgr.get_secret(api_key_env) or ""
-        elif is_local:
-            api_key = "local"
+            api_key = os.getenv(api_key_env) or read_dotenv_value(api_key_env) or sec_mgr.get_secret(api_key_env) or ""
+        if not api_key and is_local:
+            api_key = "test" if protocol == "anthropic-messages" else "local"
 
         caps = ProviderCapabilities(
             tools=True,
@@ -447,6 +617,10 @@ class LLMRouter:
             primary_name = f"link:{l_cid}"
             if l_model:
                 req.model = l_model
+            else:
+                req_link = _parse_link_ref(req.model)
+                if req_link is not None and req_link[1]:
+                    req.model = req_link[1]
         else:
             from src.providers.nim import VALIDATED_NVIDIA_TOOL_MODELS
             if (
@@ -799,12 +973,23 @@ class LLMRouter:
         pass
 
     async def close(self) -> None:
-        """Close provider sessions."""
+        """Close provider sessions and terminate managed connector lifecycle processes."""
         for provider in self._providers.values():
             try:
                 await provider.close()
             except Exception:
                 pass
+        for cid, proc in list(self._lifecycle_procs.items()):
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            self._lifecycle_procs.pop(cid, None)
 
     def save_session_log(self, path: str) -> None:
         """Compatibility no-op for session logging."""
@@ -928,7 +1113,9 @@ class LLMRouter:
             l_cid, l_model = link_active
             active_prov = f"link:{l_cid}"
             target_provider = self.get_provider(active_prov)
-            model_name = l_model or getattr(self, "_active_model", None) or getattr(target_provider, "default_model", "default")
+            raw_m = l_model or getattr(self, "_active_model", None) or getattr(target_provider, "default_model", "default")
+            raw_link_m = _parse_link_ref(str(raw_m))
+            model_name = (raw_link_m[1] if raw_link_m and raw_link_m[1] else raw_m) or getattr(target_provider, "default_model", "default")
         else:
             from src.providers.nim import VALIDATED_NVIDIA_TOOL_MODELS
             is_nvidia_model = (

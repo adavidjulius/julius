@@ -208,9 +208,10 @@ export function resolveCatalogEntry(index: CatalogIndex, query: string): Catalog
 
 export function resolveFileUrl(baseUrl: string, relOrDir: string, fileRel: string): string {
   const cleanRel = fileRel.replace(/^\/+/, '');
+  const trimmedDir = relOrDir.replace(/^\/+|\/+$/g, '');
   if (/^https?:\/\//i.test(baseUrl) || baseUrl.startsWith('file://')) {
-    const trimmedDir = relOrDir.replace(/\/+$/, '');
-    return `${baseUrl.replace(/\/+$/, '')}/${trimmedDir}/${cleanRel}`;
+    const base = baseUrl.replace(/\/+$/, '');
+    return trimmedDir ? `${base}/${trimmedDir}/${cleanRel}` : `${base}/${cleanRel}`;
   }
-  return join(baseUrl, relOrDir, cleanRel);
+  return trimmedDir ? join(baseUrl, trimmedDir, cleanRel) : join(baseUrl, cleanRel);
 }

@@ -94,7 +94,6 @@ EOF
 # ─── Argument Parsing ─────────────────────────────────────────────────────────
 
 SKIP_VERIFY="${JULIUS_SKIP_VERIFY:-0}"
-SKIP_BROWSER="${JULIUS_SKIP_BROWSER:-0}"
 SKIP_WIZARD="${JULIUS_SKIP_WIZARD:-0}"
 
 print_usage() {
@@ -104,7 +103,6 @@ ${COLOR_BOLD}${COLOR_JULIUS}Usage:${COLOR_RESET} ./install.sh [options]
 ${COLOR_BOLD}${COLOR_JULIUS}Options:${COLOR_RESET}
   --skip-wizard, -y Skip the interactive AI provider setup wizard.
   --no-verify       Skip post-install verification check.
-  --no-browser      Skip Playwright browser installation.
   -h, --help        Show this help text and exit.
 
 ${COLOR_BOLD}${COLOR_JULIUS}Environment overrides:${COLOR_RESET}
@@ -118,9 +116,6 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --no-verify)
             SKIP_VERIFY="1"
-            ;;
-        --no-browser)
-            SKIP_BROWSER="1"
             ;;
         --skip-wizard|-y)
             SKIP_WIZARD="1"
@@ -411,31 +406,38 @@ _step_provision_uv_and_python() {
         fi
     fi
 
-    # 2. Provision Python 3.12 virtual environment
-    if [ -n "${UV_BIN}" ]; then
-        # uv downloads portable Python 3.12 standalone if missing (seed pip, setuptools, wheel)
-        "${UV_BIN}" venv --seed --python 3.12 "${VENV_DIR}"
-    else
-        # Fallback to local python3 discovery if uv download failed
-        local py_cand=""
-        for p in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
-            if command -v "$p" >/dev/null 2>&1; then
-                if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-                    py_cand="$(command -v "$p")"
-                    break
-                fi
-            fi
-        done
-        if [ -z "${py_cand}" ]; then
-            printf 'Error: Unable to provision uv or locate Python 3.10+ on the machine.\n' >&2
-            return 1
-        fi
-        "${py_cand}" -m venv "${VENV_DIR}"
+    # 2. Repair incomplete venv (missing pyvenv.cfg) before creating
+    if [ -d "${VENV_DIR}" ] && { [ ! -x "${VENV_PY}" ] || [ ! -f "${VENV_DIR}/pyvenv.cfg" ]; }; then
+        rm -rf "${VENV_DIR}"
     fi
 
-    # Ensure venv python is functional
-    if [ ! -x "${VENV_PY}" ]; then
-        printf 'Error: Virtual environment python binary missing at %s\n' "${VENV_PY}" >&2
+    # 3. Provision Python 3.12 virtual environment
+    if [ ! -x "${VENV_PY}" ] || [ ! -f "${VENV_DIR}/pyvenv.cfg" ]; then
+        if [ -n "${UV_BIN}" ]; then
+            # uv downloads portable Python 3.12 standalone if missing (seed pip, setuptools, wheel)
+            "${UV_BIN}" venv --seed --python 3.12 "${VENV_DIR}"
+        else
+            # Fallback to local python3 discovery if uv download failed
+            local py_cand=""
+            for p in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+                if command -v "$p" >/dev/null 2>&1; then
+                    if "$p" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+                        py_cand="$(command -v "$p")"
+                        break
+                    fi
+                fi
+            done
+            if [ -z "${py_cand}" ]; then
+                printf 'Error: Unable to provision uv or locate Python 3.10+ on the machine.\n' >&2
+                return 1
+            fi
+            "${py_cand}" -m venv "${VENV_DIR}"
+        fi
+    fi
+
+    # Ensure venv python & pyvenv.cfg are functional
+    if [ ! -x "${VENV_PY}" ] || [ ! -f "${VENV_DIR}/pyvenv.cfg" ] || ! "${VENV_PY}" -c 'import sys' >/dev/null 2>&1; then
+        printf 'Error: Virtual environment python binary or pyvenv.cfg missing/invalid at %s\n' "${VENV_DIR}" >&2
         return 1
     fi
 }
@@ -523,25 +525,30 @@ _step_symlinks_fonts_and_path() {
     fi
 
     # 3. Install brand & code fonts
-    if [ "${OS_FAMILY}" = "macos" ]; then
+    local font_src=""
+    if [ -d "${SCRIPT_DIR}/assets/fonts" ]; then
+        font_src="${SCRIPT_DIR}/assets/fonts"
+    elif [ -d "${SCRIPT_DIR}/docs/fonts" ]; then
+        font_src="${SCRIPT_DIR}/docs/fonts"
+    elif [ -d "${SCRIPT_DIR}/Julius_Fonts" ]; then
+        font_src="${SCRIPT_DIR}/Julius_Fonts"
+    fi
+
+    if [ "${OS_FAMILY}" = "macos" ] && [ -n "${font_src}" ]; then
         local font_dir="${HOME}/Library/Fonts"
         mkdir -p "${font_dir}" 2>/dev/null || true
-        if [ -d "${SCRIPT_DIR}/Julius_Fonts" ]; then
-            cp -f "${SCRIPT_DIR}/Julius_Fonts"/Julius-*.ttf "${font_dir}/" 2>/dev/null || true
-            cp -f "${SCRIPT_DIR}/Julius_Fonts"/Julius-*.otf "${font_dir}/" 2>/dev/null || true
+        cp -f "${font_src}"/Julius-*.ttf "${font_dir}/" 2>/dev/null || true
+        cp -f "${font_src}"/Julius-*.otf "${font_dir}/" 2>/dev/null || true
+        if [ -d "${font_src}/code" ]; then
+            cp -f "${font_src}/code"/JetBrainsMono-*.ttf "${font_dir}/" 2>/dev/null || true
         fi
-        if [ -d "${SCRIPT_DIR}/Julius_Fonts/code" ]; then
-            cp -f "${SCRIPT_DIR}/Julius_Fonts/code"/JetBrainsMono-*.ttf "${font_dir}/" 2>/dev/null || true
-        fi
-    elif [ "${OS_FAMILY}" = "linux" ]; then
+    elif [ "${OS_FAMILY}" = "linux" ] && [ -n "${font_src}" ]; then
         local font_dir="${HOME}/.local/share/fonts"
         mkdir -p "${font_dir}" 2>/dev/null || true
-        if [ -d "${SCRIPT_DIR}/Julius_Fonts" ]; then
-            cp -f "${SCRIPT_DIR}/Julius_Fonts"/Julius-*.ttf "${font_dir}/" 2>/dev/null || true
-            cp -f "${SCRIPT_DIR}/Julius_Fonts"/Julius-*.otf "${font_dir}/" 2>/dev/null || true
-        fi
-        if [ -d "${SCRIPT_DIR}/Julius_Fonts/code" ]; then
-            cp -f "${SCRIPT_DIR}/Julius_Fonts/code"/JetBrainsMono-*.ttf "${font_dir}/" 2>/dev/null || true
+        cp -f "${font_src}"/Julius-*.ttf "${font_dir}/" 2>/dev/null || true
+        cp -f "${font_src}"/Julius-*.otf "${font_dir}/" 2>/dev/null || true
+        if [ -d "${font_src}/code" ]; then
+            cp -f "${font_src}/code"/JetBrainsMono-*.ttf "${font_dir}/" 2>/dev/null || true
         fi
         if command -v fc-cache >/dev/null 2>&1; then
             fc-cache -f "${font_dir}" 2>/dev/null || true
