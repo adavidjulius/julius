@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isValidPythonCandidate } from '../bridge/AgentBridge.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -36,16 +37,18 @@ export function resolveTsxCli(installDir?: string): string | null {
 
 export function resolvePythonBin(rawBin: string, installDir?: string): string {
   const envPy = process.env.JULIUS_PYTHON_EXE;
-  if (envPy && existsSync(envPy)) return envPy;
+  if (envPy && isValidPythonCandidate(envPy)) return envPy;
   const isWin = process.platform === 'win32';
   const venvRel = isWin ? '.venv/Scripts/python.exe' : '.venv/bin/python';
+  const repoRoot = process.env.JULIUS_REPO_ROOT;
   const candidates = [
     ...(installDir ? [join(installDir, venvRel)] : []),
+    ...(repoRoot ? [resolve(repoRoot, venvRel)] : []),
     resolve(__dirname, '../../../..', venvRel),
     resolve(process.cwd(), venvRel),
   ];
   for (const c of candidates) {
-    if (existsSync(c)) return c;
+    if (isValidPythonCandidate(c)) return c;
   }
   return rawBin;
 }
