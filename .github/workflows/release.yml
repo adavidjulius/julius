@@ -1,0 +1,132 @@
+name: Release Julius Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: package-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            artifact_name: julius-linux-x64.tar.gz
+          - name: macos-arm64
+            os: macos-14
+            artifact_name: julius-macos-arm64.tar.gz
+          - name: windows-x64
+            os: windows-latest
+            artifact_name: julius-windows-x64.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: src/tui_ts/package-lock.json
+
+      - name: Install Python dependencies & verify gates
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pydantic-settings
+          python scripts/assert_no_web_scraping_imports.py
+          python scripts/assert_no_private_ips.py
+          python .github/scripts/check_doc_source_of_truth.py
+          python .github/scripts/check_release_readiness.py
+
+      - name: Build & test TypeScript TUI
+        working-directory: src/tui_ts
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Package Julius bundle and SHA-256 checksum
+        shell: bash
+        env:
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          npm --prefix src/tui_ts prune --omit=dev
+          python - <<'PY'
+          import hashlib, os, pathlib, shutil
+
+          dist = pathlib.Path("dist")
+          staging_root = pathlib.Path("staging/julius")
+          shutil.rmtree(staging_root, ignore_errors=True)
+          dist.mkdir(parents=True, exist_ok=True)
+          staging_root.mkdir(parents=True, exist_ok=True)
+
+          ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".DS_Store", ".git", ".julius")
+          shutil.copytree("src", staging_root / "src", ignore=ignore, dirs_exist_ok=True)
+          for dname in ("frontend", "assets", ".agents"):
+              dp = pathlib.Path(dname)
+              if dp.is_dir():
+                  shutil.copytree(dp, staging_root / dname, ignore=ignore, dirs_exist_ok=True)
+
+          files_to_copy = [
+              "run_agent.py", "julius", "julius.py", "julius_cli.py", "julius_gui.py", "juliusd.py",
+              "julius.cmd", "julius.ps1", "start_tui.sh", "start_tui.ps1",
+              "install.sh", "install.ps1", "install.py", "setup.bat",
+              "pricing.yaml", "mcp_allowlist.json", ".env.example",
+              "README.md", "LICENSE",
+          ]
+          files_to_copy.extend(p.name for p in sorted(pathlib.Path(".").glob("requirements*.txt")))
+          for fname in files_to_copy:
+              p = pathlib.Path(fname)
+              if p.is_file():
+                  shutil.copy2(p, staging_root / fname)
+
+          artifact_name = os.environ["ARTIFACT_NAME"]
+          if artifact_name.endswith(".zip"):
+              base = artifact_name[:-4]
+              shutil.make_archive(str(dist / base), "zip", "staging", "julius")
+          elif artifact_name.endswith(".tar.gz"):
+              base = artifact_name[:-7]
+              shutil.make_archive(str(dist / base), "gztar", "staging", "julius")
+          else:
+              raise ValueError(f"Unsupported artifact extension: {artifact_name}")
+
+          artifact_path = dist / artifact_name
+          digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+          with (dist / f"{artifact_name}.sha256").open("w", encoding="utf-8", newline="\n") as f:
+              f.write(f"{digest}  {artifact_name}\n")
+          PY
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.artifact_name }}
+            dist/${{ matrix.artifact_name }}.sha256
+
+      - name: Upload release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/${{ matrix.artifact_name }}
+            dist/${{ matrix.artifact_name }}.sha256
+          fail_on_unmatched_files: true

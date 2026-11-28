@@ -1,0 +1,190 @@
+import { loadCatalog } from './catalog.js';
+import {
+  linkConnector,
+  listInstalledConnectors,
+  setConnectorEnabled,
+  unlinkConnector,
+  updateInstalledConnectors,
+} from './installer.js';
+import { DotLoader, formatTrustSummary, promptInstallConfirmation } from './ui_progress.js';
+
+function formatCapabilitiesSummary(manifest: {
+  capabilities: {
+    tools?: Array<{ name: string }>;
+    provider?: { models: Array<{ id: string }> };
+    mcp?: { server_name: string };
+    skill?: { path: string };
+  };
+}): string {
+  const parts: string[] = [];
+  if (manifest.capabilities.tools?.length) {
+    parts.push(`tools: ${manifest.capabilities.tools.map((t) => t.name).join(', ')}`);
+  }
+  if (manifest.capabilities.provider) {
+    parts.push(`provider models: ${manifest.capabilities.provider.models.length}`);
+  }
+  if (manifest.capabilities.mcp) {
+    parts.push(`mcp: ${manifest.capabilities.mcp.server_name}`);
+  }
+  if (manifest.capabilities.skill) {
+    parts.push(`skill: ${manifest.capabilities.skill.path}`);
+  }
+  return parts.length ? ` (${parts.join(' · ')})` : '';
+}
+
+function parseFlags(args: string[]): { yes: boolean; all: boolean; version?: string; positionals: string[] } {
+  let yes = false;
+  let all = false;
+  let version: string | undefined;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-y' || a === '--yes') {
+      yes = true;
+    } else if (a === '--all') {
+      all = true;
+    } else if (a === '--version' && i + 1 < args.length) {
+      version = args[i + 1];
+      i++;
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { yes, all, version, positionals };
+}
+
+export async function runConnectorCli(argv: string[]): Promise<number> {
+  const [subcmdRaw, ...rest] = argv;
+  const subcmd = (subcmdRaw || 'list').toLowerCase();
+  const { yes, all, version, positionals } = parseFlags(rest);
+  const loader = new DotLoader();
+
+  const onSigInt = () => {
+    loader.stop(false);
+    process.stdout.write('\x1b[?25h\x1b[2 q\n');
+    process.exit(130);
+  };
+  process.once('SIGINT', onSigInt);
+
+  try {
+    if (subcmd === 'link') {
+      const target = positionals[0];
+      if (!target) {
+        console.error('Usage: julius link <name|url|path> [-y] [--version x.y.z]');
+        return 1;
+      }
+
+      const { record } = await linkConnector(target, {
+        yes,
+        version,
+        onConfirm: async (manifest, info) => {
+          if (info) console.log(`  ${info}`);
+          for (const line of formatTrustSummary(manifest)) console.log(line);
+          if (yes) return true;
+          return await promptInstallConfirmation(`Install ${manifest.id}?`);
+        },
+        onStage: (stage, detail) => {
+          if (stage === 'downloading') {
+            loader.start(`Downloading ${detail || target}`);
+          } else if (stage === 'verifying') {
+            loader.stop(true);
+            console.log('  Verifying checksum...');
+          } else if (stage === 'bootstrapping') {
+            console.log('  Setting up isolated runtime...');
+          }
+        },
+      });
+
+      loader.stop(false);
+      console.log(`  Done. Linked ${record.id}${formatCapabilitiesSummary(record.manifest)}.`);
+      return 0;
+    }
+
+    if (subcmd === 'unlink') {
+      const id = positionals[0];
+      if (!id) {
+        console.error('Usage: julius unlink <id>');
+        return 1;
+      }
+      const removed = unlinkConnector(id);
+      if (!removed) {
+        console.error(`  Connector "${id}" is not installed.`);
+        return 1;
+      }
+      console.log(`  Done. Unlinked ${id}.`);
+      return 0;
+    }
+
+    if (subcmd === 'list' || subcmd === 'links') {
+      const records = listInstalledConnectors();
+      if (records.length === 0) {
+        console.log('  No connectors linked yet. Run: julius link <name>');
+        return 0;
+      }
+      for (const r of records) {
+        const status = r.enabled ? 'ready' : 'disabled';
+        console.log(`  • ${r.id} (v${r.version} · ${r.kind} · ${r.trust_tier} · ${status})`);
+      }
+      return 0;
+    }
+
+    if (subcmd === 'search') {
+      const q = positionals.join(' ').toLowerCase();
+      const { index } = await loadCatalog();
+      const hits = index.connectors.filter((c) => {
+        if (!q) return true;
+        return (
+          c.id.toLowerCase().includes(q) ||
+          c.description.toLowerCase().includes(q) ||
+          (c.tags || []).some((t) => t.toLowerCase().includes(q)) ||
+          (c.aliases || []).some((a) => a.toLowerCase().includes(q))
+        );
+      });
+      if (hits.length === 0) {
+        console.log(`  No connectors matched "${q}".`);
+        return 0;
+      }
+      for (const h of hits) {
+        console.log(`  • ${h.id} (v${h.version} · ${h.kind} · ${h.trust_tier}) — ${h.description}`);
+      }
+      return 0;
+    }
+
+    if (subcmd === 'update') {
+      const targetId = all ? undefined : positionals[0];
+      const updated = await updateInstalledConnectors(targetId, yes);
+      if (updated.length === 0) {
+        console.log('  All linked connectors are up to date.');
+      } else {
+        console.log(`  Done. Updated: ${updated.join(', ')}.`);
+      }
+      return 0;
+    }
+
+    if (subcmd === 'enable' || subcmd === 'disable') {
+      const id = positionals[0];
+      if (!id) {
+        console.error(`Usage: julius link ${subcmd} <id>`);
+        return 1;
+      }
+      const rec = setConnectorEnabled(id, subcmd === 'enable');
+      console.log(`  Done. Connector ${rec.id} is now ${rec.enabled ? 'enabled' : 'disabled'}.`);
+      return 0;
+    }
+
+    console.error(`Unknown connector command: ${subcmd}`);
+    return 1;
+  } catch (err) {
+    loader.stop(false);
+    console.error(`  Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  } finally {
+    process.off('SIGINT', onSigInt);
+  }
+}
+
+const isMain = process.argv[1] && process.argv[1].endsWith('cli.js') || process.argv[1]?.endsWith('cli.ts');
+if (isMain && !process.env.JULIUS_CONNECTOR_CLI_NO_AUTO) {
+  runConnectorCli(process.argv.slice(2)).then((code) => process.exit(code));
+}

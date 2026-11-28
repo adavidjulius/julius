@@ -1,0 +1,26 @@
+# Keep docker build context small and exclude secrets/runtime state.
+.git
+.github
+.env
+.env.*
+!.env.example
+.julius
+**/.julius
+.julius_data
+.venv
+venv
+Julius_Test
+workspaces
+logs
+*.pdf
+*.db
+*.db-*
+**/*.sqlite*
+**/target
+**/.cursor
+**/node_modules
+**/dist
+**/build
+**/*.log
+**/*.tmp
+**/.DS_Store

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Julius local pre-push safety gate.
+#
+# Install with:
+#   git config core.hooksPath .github/hooks
+#
+# Mirrors CI static gates and TypeScript TUI typechecking before pushing.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"
+cd "$repo_root"
+
+if [[ "${SKIP_JULIUS_PRE_PUSH:-}" == "1" ]]; then
+  echo "pre-push: SKIP_JULIUS_PRE_PUSH=1 set; skipping checks" >&2
+  exit 0
+fi
+
+PYTHON_BIN=""
+for _cand in ".venv/bin/python" ".venv/Scripts/python.exe" "python3" "python"; do
+  if [[ -x "$_cand" ]] || command -v "$_cand" >/dev/null 2>&1; then
+    PYTHON_BIN="$_cand"
+    break
+  fi
+done
+if [[ -z "$PYTHON_BIN" ]]; then
+  echo "pre-push: no Python interpreter found" >&2
+  exit 1
+fi
+
+echo "pre-push: running Python CI security & doc gates" >&2
+"$PYTHON_BIN" scripts/assert_no_web_scraping_imports.py >&2
+"$PYTHON_BIN" scripts/assert_no_private_ips.py >&2
+"$PYTHON_BIN" .github/scripts/check_doc_source_of_truth.py >&2
+"$PYTHON_BIN" .github/scripts/check_release_readiness.py >&2
+
+if [[ -d "src/tui_ts/node_modules" ]] && command -v npm >/dev/null 2>&1; then
+  echo "pre-push: npm run typecheck (src/tui_ts)" >&2
+  (cd src/tui_ts && npm run typecheck >&2)
+fi

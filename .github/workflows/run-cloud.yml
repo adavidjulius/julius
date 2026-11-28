@@ -1,0 +1,198 @@
+name: Run Julius in Cloud (Web UI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_hours:
+        description: 'Duration to keep Julius running in the cloud (hours, integer 1-6)'
+        required: false
+        default: '6'
+
+permissions:
+  contents: read
+
+jobs:
+  run-julius:
+    name: Run Julius Cloud Instance & Public Tunnel
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl jq
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-linux.txt pyyaml httpx cryptography google-api-python-client
+          python -m playwright install --with-deps chromium || true
+
+      - name: Install Pinned Cloudflare Tunnel (cloudflared 2026.11.2)
+        env:
+          CLOUDFLARED_VERSION: "2026.11.2"
+          CLOUDFLARED_SHA256: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+        run: |
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" -o cloudflared
+          echo "${CLOUDFLARED_SHA256}  cloudflared" | sha256sum -c -
+          chmod +x cloudflared
+          sudo mv cloudflared /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Configure Julius Environment
+        env:
+          SECRET_ADMIN_PASSWORD: ${{ secrets.JULIUS_CLOUD_ADMIN_PASSWORD }}
+          DURATION_HOURS_INPUT: ${{ github.event.inputs.duration_hours }}
+        run: |
+          DURATION_HOURS="${DURATION_HOURS_INPUT:-6}"
+          if [[ ! "$DURATION_HOURS" =~ ^[1-6]$ ]]; then
+            echo "::error::duration_hours must be an integer between 1 and 6"
+            exit 1
+          fi
+
+          if [ -z "$SECRET_ADMIN_PASSWORD" ]; then
+            echo "::error::JULIUS_CLOUD_ADMIN_PASSWORD secret must be set before launching Julius Cloud"
+            exit 1
+          fi
+          ADMIN_PASSWORD="$SECRET_ADMIN_PASSWORD"
+          echo "::add-mask::$ADMIN_PASSWORD"
+
+          umask 077
+          {
+            echo "JULIUS_HOST=127.0.0.1"
+            echo "JULIUS_WS_PORT=8080"
+            echo "JULIUS_HEADLESS=true"
+            echo "JULIUS_VOICE_ENABLED=false"
+            echo "JULIUS_ADMIN_USERNAME=david julius"
+            echo "JULIUS_ADMIN_EMAIL=david@julius.ai"
+            printf 'JULIUS_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD"
+          } > .env
+          chmod 600 .env
+
+      - name: Start Julius Agent Server
+        run: |
+          python3 julius_gui.py --host 127.0.0.1 --port 8080 > julius.log 2>&1 &
+          echo $! > julius.pid
+
+          echo "Waiting for Julius Web UI to initialize on 127.0.0.1:8080..."
+          READY=0
+          for i in $(seq 1 45); do
+            if curl -s -f http://127.0.0.1:8080/ > /dev/null 2>&1 || curl -s -f http://127.0.0.1:8080/login > /dev/null 2>&1; then
+              echo "✅ Julius Web UI is up and running on 127.0.0.1:8080!"
+              READY=1
+              break
+            fi
+            if ! kill -0 "$(cat julius.pid)" 2>/dev/null; then
+              echo "❌ Julius server process terminated unexpectedly!"
+              cat julius.log
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "❌ Julius Web UI failed to bind 127.0.0.1:8080 within 45 seconds!"
+            cat julius.log
+            exit 1
+          fi
+
+      - name: Launch Cloudflare Quick Tunnel & Publish URL
+        id: tunnel
+        run: |
+          echo "Starting Cloudflare Quick Tunnel..."
+          cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > cloudflared.log 2>&1 &
+          echo $! > cloudflared.pid
+
+          echo "Waiting for Cloudflare Tunnel URL..."
+          TUNNEL_URL=""
+          for i in $(seq 1 60); do
+            TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cloudflared.log | head -n 1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              echo "✅ Cloudflare Tunnel is established: $TUNNEL_URL"
+              break
+            fi
+            if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
+              echo "❌ cloudflared exited unexpectedly!"
+              cat cloudflared.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "❌ Failed to obtain Cloudflare Tunnel URL"
+            cat cloudflared.log
+            exit 1
+          fi
+
+          echo "url=$TUNNEL_URL" >> "$GITHUB_OUTPUT"
+          echo "$TUNNEL_URL" > live_cloud_url.txt
+
+          echo "=========================================================================="
+          echo "🚀 JULIUS AGENT IS RUNNING LIVE IN THE CLOUD!"
+          echo "🌐 ACCESS URL : $TUNNEL_URL"
+          echo "👤 USERNAME   : david julius"
+          echo "🔑 PASSWORD   : Stored via GitHub Secret JULIUS_CLOUD_ADMIN_PASSWORD (or masked runtime token)"
+          echo "=========================================================================="
+
+          cat << EOF >> "$GITHUB_STEP_SUMMARY"
+          # 🚀 Julius Agent is Running Live in the Cloud!
+
+          Your Julius agent is actively running behind an authenticated local tunnel (\`127.0.0.1:8080\`).
+
+          ### 🔗 [👉 Open Julius Agent Web UI 👈]($TUNNEL_URL)
+
+          | Detail | Value |
+          |---|---|
+          | **Live URL** | [\`$TUNNEL_URL\`]($TUNNEL_URL) |
+          | **Username** | \`david julius\` |
+          | **Password** | Configured via \`JULIUS_CLOUD_ADMIN_PASSWORD\` secret (never logged) |
+          | **Status** | 🟢 Online (Cloud Hosted) |
+          EOF
+
+      - name: Upload Live URL Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: julius-live-cloud-url
+          path: live_cloud_url.txt
+          retention-days: 1
+
+      - name: Keep Julius Alive in Cloud
+        env:
+          DURATION_HOURS_INPUT: ${{ github.event.inputs.duration_hours }}
+        run: |
+          DURATION_HOURS="${DURATION_HOURS_INPUT:-6}"
+          if [[ ! "$DURATION_HOURS" =~ ^[1-6]$ ]]; then
+            echo "::error::duration_hours must be an integer between 1 and 6"
+            exit 1
+          fi
+          DURATION_SECS=$((DURATION_HOURS * 3600))
+          echo "Keeping Julius server alive in the cloud for $DURATION_HOURS hours ($DURATION_SECS seconds)..."
+
+          ELAPSED=0
+          while [ "$ELAPSED" -lt "$DURATION_SECS" ]; do
+            if ! kill -0 "$(cat julius.pid)" 2>/dev/null; then
+              echo "❌ Julius server process stopped!"
+              cat julius.log
+              exit 1
+            fi
+            if ! kill -0 "$(cat cloudflared.pid)" 2>/dev/null; then
+              echo "❌ Cloudflare tunnel process stopped!"
+              cat cloudflared.log
+              exit 1
+            fi
+            sleep 15
+            ELAPSED=$((ELAPSED + 15))
+          done
+          echo "Cloud execution duration complete."

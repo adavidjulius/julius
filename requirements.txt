@@ -1,0 +1,6 @@
+# Julius Dependencies
+# Core dependencies required for CLI, TUI bridge, tool orchestration, and browser automation:
+-r requirements-core.txt
+
+# Optional dependencies for desktop packaging, voice assistant, and integrations:
+-r requirements-extras.txt

@@ -1,0 +1,21 @@
+[Unit]
+Description=Julius 24/7 Autonomous AI Agent Service
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+EnvironmentFile=-%h/.julius/.env
+Type=simple
+WorkingDirectory=%h/.julius
+ExecStart=%h/.julius/.venv/bin/python3 -u julius_gui.py --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+KillMode=mixed
+TimeoutStopSec=15
+StandardOutput=append:%h/.julius/logs/julius_server.log
+StandardError=append:%h/.julius/logs/julius_server.log
+
+[Install]
+WantedBy=default.target

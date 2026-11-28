@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Julius CLI wrapper script
+# Runs the autonomous AI copilot inside the project virtual environment.
+
+# Ensure standard tool directories and isolated runtimes are included in PATH
+export PATH="${HOME}/.julius/runtime/node/bin:${HOME}/.julius/runtime/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
+export FORCE_COLOR=2
+export PYTHONIOENCODING=utf-8
+export PYTHONUNBUFFERED=1
+unset COLORTERM
+
+# Resolve symlinks to find the real project directory
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+
+if [ -f "${SCRIPT_DIR}/.venv/bin/python" ]; then
+    PYTHON_BIN="${SCRIPT_DIR}/.venv/bin/python"
+elif [ -f "${SCRIPT_DIR}/.venv/bin/python3" ]; then
+    PYTHON_BIN="${SCRIPT_DIR}/.venv/bin/python3"
+elif [ -n "${VIRTUAL_ENV:-}" ] && [ -f "${VIRTUAL_ENV}/bin/python3" ]; then
+    PYTHON_BIN="${VIRTUAL_ENV}/bin/python3"
+elif command -v python3.14 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3.14)"
+elif command -v python3.12 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3.12)"
+elif command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v python3)"
+else
+    echo "[ERROR] Python 3 not found. Please run ./install.sh first." >&2
+    exit 1
+fi
+
+if [ ! -f "${SCRIPT_DIR}/run_agent.py" ]; then
+    echo "[ERROR] Julius entrypoint run_agent.py not found in ${SCRIPT_DIR}." >&2
+    exit 1
+fi
+
+export JULIUS_REPO_ROOT="${SCRIPT_DIR}"
+export JULIUS_PYTHON_EXE="${PYTHON_BIN}"
+
+exec "${PYTHON_BIN}" "${SCRIPT_DIR}/run_agent.py" "$@"

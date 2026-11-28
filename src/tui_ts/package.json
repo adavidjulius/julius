@@ -1,0 +1,38 @@
+{
+  "name": "@julius/tui",
+  "version": "2.0.0",
+  "description": "High-performance React Ink TypeScript Terminal UI for Julius",
+  "type": "module",
+  "main": "dist/index.js",
+  "homepage": "https://github.com/adavidjulius/julius",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/adavidjulius/julius.git"
+  },
+  "bugs": {
+    "url": "https://github.com/adavidjulius/julius/issues"
+  },
+  "author": "David Julius",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc",
+    "start": "tsx src/index.tsx",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx tests/simulation.test.ts && tsx tests/mouse_selection.test.ts && tsx tests/hint_dismissal.test.ts && tsx tests/thinking_and_action.test.ts && tsx tests/transcript_mode_and_stream_dedup.test.tsx && tsx tests/slash_accept_tokens.test.tsx",
+    "test:all": "tsx tests/simulation.test.ts && tsx tests/mouse_selection.test.ts && tsx tests/hint_dismissal.test.ts && tsx tests/thinking_and_action.test.ts && tsx tests/transcript_mode_and_stream_dedup.test.tsx && tsx tests/slash_accept_tokens.test.tsx && tsx tests/agent_parity_fixes.test.ts && tsx tests/agent_parity_ui.test.ts && tsx tests/attachment_drop.test.ts && tsx tests/auto_scroll.test.ts && tsx tests/confirmation_diff.test.ts && tsx tests/motion_and_agent_picker.test.ts && tsx tests/prompt_finished_safety.test.ts && tsx tests/status_line_and_escape.test.tsx && tsx tests/step_suppression_and_ergonomics.test.tsx && tsx tests/table_and_emoji.test.ts && tsx tests/ui_and_permission_refinements.test.ts && tsx tests/virtual_line_scroll.test.ts",
+    "test:e2e": "tsx tests/e2e_parity.test.ts",
+    "test:ipc": "tsx tests/ipc.test.ts",
+    "test:thinking": "tsx tests/thinking_and_action.test.ts"
+  },
+  "dependencies": {
+    "chalk": "^5.3.0",
+    "ink": "^5.0.1",
+    "react": "^18.3.1",
+    "tsx": "^4.19.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "^18.3.12",
+    "typescript": "^5.6.3"
+  }
+}
