@@ -533,7 +533,8 @@ export const VirtualConversationView: React.FC<VirtualConversationViewProps> = (
     const hintStr = showInlineHint ? ctrlTHint : '';
 
     const maxHeaderW = Math.max(12, columns - outputMargin - 10 - hintStr.length);
-    const headerTitle = formatThinkingHeader(rawClean, maxHeaderW, durationS);
+    const displayDuration = !isLive && durationS && durationS > 0 ? durationS : undefined;
+    const headerTitle = formatThinkingHeader(rawClean, maxHeaderW, displayDuration);
 
     const iconGlyph = isLive ? `${SPINNER_FRAMES[spinnerIndex]} ` : (stepsPanelOpen ? '● ' : '');
     const arrowGlyph = thinkingTextOpen ? '⌄ ' : '› ';
@@ -871,6 +872,7 @@ export const VirtualConversationView: React.FC<VirtualConversationViewProps> = (
 
   // 2. CONVERSATION TURNS
   for (const m of messages) {
+    seenThoughtParagraphs.clear();
     if (m.role === 'user') {
       const userContent = m.content.trim().replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       const rawLines = userContent.split('\n');
@@ -1045,6 +1047,7 @@ export const VirtualConversationView: React.FC<VirtualConversationViewProps> = (
   }
 
   // 3. LIVE TURN (Two-tier: collapsed live dot OR full Ctrl+O steps panel)
+  seenThoughtParagraphs.clear();
   const realLiveTools = filterRealTools(currentTurnTools);
   const hasLiveInlineThoughts = Boolean(activeTurnBlocks && activeTurnBlocks.some((b) => b.type === 'thought'));
 
@@ -1144,6 +1147,10 @@ export const VirtualConversationView: React.FC<VirtualConversationViewProps> = (
           appendToolBlockLines(blk.tool, `live_tl_${bIdx}`, false);
         }
       });
+      const lastBlock = activeTurnBlocks[activeTurnBlocks.length - 1];
+      if (activeThinking?.isRunning && lastBlock && lastBlock.type !== 'thought') {
+        appendThoughtBlockLines('', activeThinking.label || 'Thinking', 'live_next_th', true, undefined, true);
+      }
     } else if (realLiveTools.length > 0) {
       realLiveTools.forEach((t, tIdx) => {
         appendToolBlockLines(t, `live_tl_${tIdx}`, true);

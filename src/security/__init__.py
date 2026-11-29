@@ -9,6 +9,8 @@ battle-tested stdlib primitives (SHA3-512 + BLAKE2b). Use hashlib directly.
 from .workspace_sandbox import WorkspaceSandbox
 from .command_policy import CommandPolicy
 from .audit import AuditLogger, CryptographicAuditLedger
+from .path_guard import PathGuard
+from .context import SecurityContext
 from src.security_policy import SecurityPolicy
 
 __all__ = [
@@ -16,5 +18,7 @@ __all__ = [
     "CommandPolicy",
     "AuditLogger",
     "CryptographicAuditLedger",
+    "PathGuard",
+    "SecurityContext",
     "SecurityPolicy",
 ]

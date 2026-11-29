@@ -58,96 +58,14 @@ from src.providers.base import (
     LLMResponse,
 )
 from src.settings import get_settings
+from src.telemetry.token_service import estimate_messages_tokens, estimate_text_tokens
 
 logger = logging.getLogger(__name__)
-
-_TOKEN_SEG_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
-_TIKTOKEN_CACHE: Dict[str, Any] = {}
-
-
-def _get_tiktoken_encoder(model: Optional[str] = None) -> Any:
-    """Return a cached tiktoken encoder if installed, else None."""
-    cache_key = model or "__default__"
-    if cache_key in _TIKTOKEN_CACHE:
-        return _TIKTOKEN_CACHE[cache_key]
-    try:
-        import tiktoken  # type: ignore
-    except ImportError:
-        _TIKTOKEN_CACHE[cache_key] = None
-        return None
-    enc = None
-    if model:
-        try:
-            enc = tiktoken.encoding_for_model(model)
-        except Exception:
-            enc = None
-    if enc is None:
-        try:
-            enc = tiktoken.get_encoding("cl100k_base")
-        except Exception:
-            enc = None
-    _TIKTOKEN_CACHE[cache_key] = enc
-    return enc
-
-
-def estimate_text_tokens(text: Optional[str], model: Optional[str] = None) -> int:
-    """Deterministic token estimator using tiktoken when installed, else calibrated UTF-8/subword heuristics."""
-    if not text or not isinstance(text, str):
-        return 0
-    enc = _get_tiktoken_encoder(model)
-    if enc is not None:
-        try:
-            return max(1, len(enc.encode(text)))
-        except Exception:
-            pass
-    tokens = 0
-    for seg in _TOKEN_SEG_RE.findall(text):
-        utf8_len = len(seg.encode("utf-8"))
-        if utf8_len > len(seg):
-            tokens += max(1, (utf8_len + 1) // 2)
-        elif seg.isalnum():
-            tokens += max(1, (len(seg) + 4) // 5)
-        else:
-            tokens += 1
-    return max(1, tokens)
-
-
-def estimate_messages_tokens(
-    messages: List[ChatMessage],
-    tools: Optional[List[Any]] = None,
-    model: Optional[str] = None,
-) -> int:
-    """Estimate total prompt tokens across serialized chat messages and optional tool schemas."""
-    total = 0
-    for msg in messages:
-        total += 4
-        if msg.role:
-            total += estimate_text_tokens(msg.role, model=model)
-        if msg.content:
-            total += estimate_text_tokens(msg.content, model=model)
-        if getattr(msg, "name", None):
-            total += estimate_text_tokens(msg.name, model=model)
-        if getattr(msg, "tool_calls", None):
-            try:
-                total += estimate_text_tokens(json.dumps(msg.tool_calls, default=str), model=model)
-            except Exception:
-                total += estimate_text_tokens(str(msg.tool_calls), model=model)
-    if tools:
-        for t in tools:
-            try:
-                tool_blob = (
-                    f"{getattr(t, 'name', '')} {getattr(t, 'description', '')} "
-                    f"{json.dumps(getattr(t, 'parameters', {}), default=str)}"
-                )
-            except Exception:
-                tool_blob = str(t)
-            total += estimate_text_tokens(tool_blob, model=model)
-    return max(1, total) if (messages or tools) else 0
 
 
 def _parse_link_ref(raw: str) -> Optional[tuple[str, Optional[str]]]:
     """Parse 'link:<id>/<model>', 'connector:<id>/<model>', or bare linked connector model IDs."""
-    from src.agent_config import resolve_connector_model
+    from src.connectors.manager import resolve_connector_model
     return resolve_connector_model(raw)
 
 
@@ -400,8 +318,8 @@ class LLMRouter:
         """Terminate lifecycle child processes for connectors that were removed or disabled."""
         if not self._lifecycle_procs:
             return
-        from src.agent_config import load_installed_connectors
-        installed = load_installed_connectors(enabled_only=True)
+        from src.connectors.manager import _get_effective_installed_connectors
+        installed = _get_effective_installed_connectors(enabled_only=True)
         for cid in list(self._lifecycle_procs.keys()):
             if cid not in installed:
                 proc = self._lifecycle_procs.pop(cid, None)
@@ -417,15 +335,15 @@ class LLMRouter:
 
     def _get_or_build_linked_provider(self, connector_id: str) -> Optional[LLMProvider]:
         """Resolve an installed, SHA-256 verified provider connector dynamically."""
-        from src.agent_config import (
+        from src.connectors.manager import (
+            _get_effective_installed_connectors,
             is_loopback_endpoint,
-            load_installed_connectors,
             normalize_provider_spec,
             verify_connector_lock,
         )
 
         provider_key = f"link:{connector_id}"
-        installed = load_installed_connectors(enabled_only=True)
+        installed = _get_effective_installed_connectors(enabled_only=True)
         rec = installed.get(connector_id)
         if not rec:
             # Allow manually registered test mocks if they weren't created from disk
@@ -547,9 +465,11 @@ class LLMRouter:
             or clean.startswith("nvidia/")
             or clean.startswith("moonshotai/")
             or clean.startswith("google/gemma")
+            or clean.startswith("minimaxai/")
             or "kimi" in clean
             or "gemma" in clean
             or "nemotron" in clean
+            or "minimax" in clean
             or "muse-glimmer" in clean
         ):
             nvidia_prov = self._providers.get("nvidia") or self._providers.get("nemotron")
@@ -628,9 +548,11 @@ class LLMRouter:
                 or raw_primary.lower().startswith("nvidia/")
                 or raw_primary.lower().startswith("moonshotai/")
                 or raw_primary.lower().startswith("google/gemma")
+                or raw_primary.lower().startswith("minimaxai/")
                 or "kimi" in raw_primary.lower()
                 or "gemma" in raw_primary.lower()
                 or "nemotron" in raw_primary.lower()
+                or "minimax" in raw_primary.lower()
                 or "muse-glimmer" in raw_primary.lower()
             ):
                 primary_name = "nvidia"
@@ -1029,9 +951,11 @@ class LLMRouter:
                 prov_clean.startswith("nvidia/")
                 or prov_clean.startswith("moonshotai/")
                 or prov_clean.startswith("google/")
+                or prov_clean.startswith("minimaxai/")
                 or ("kimi" in prov_clean and prov_clean.startswith("moonshotai/"))
                 or "gemma" in prov_clean
                 or "nemotron" in prov_clean
+                or "minimax" in prov_clean
                 or prov_clean in ("nvidia", "nemotron")
             ):
                 self._provider_key = "nvidia"
@@ -1123,9 +1047,11 @@ class LLMRouter:
                 or active_prov.lower().startswith("nvidia/")
                 or active_prov.lower().startswith("moonshotai/")
                 or active_prov.lower().startswith("google/gemma")
+                or active_prov.lower().startswith("minimaxai/")
                 or "kimi" in active_prov.lower()
                 or "gemma" in active_prov.lower()
                 or "nemotron" in active_prov.lower()
+                or "minimax" in active_prov.lower()
                 or "muse-glimmer" in active_prov.lower()
                 or active_prov.lower() in ("nvidia", "nemotron")
             )
@@ -1527,8 +1453,8 @@ class LLMRouter:
         if link_ref is not None:
             cid, l_model = link_ref
             try:
-                from src.agent_config import load_installed_connectors, normalize_provider_spec
-                rec = load_installed_connectors(enabled_only=True).get(cid)
+                from src.connectors.manager import _get_effective_installed_connectors, normalize_provider_spec
+                rec = _get_effective_installed_connectors(enabled_only=True).get(cid)
                 if rec:
                     prov_spec = normalize_provider_spec(rec.get("manifest") or {}) or {}
                     for m_entry in (prov_spec.get("models") or []):

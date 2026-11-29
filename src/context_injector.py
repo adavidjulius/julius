@@ -47,6 +47,8 @@ _ENTRY_MARKERS: list[tuple[str, str]] = [
     ('run_agent.py', 'Agent entry: `run_agent.py`'),
     ('src/tui_ts/src/App.tsx', 'TypeScript TUI entry: `src/tui_ts/src/App.tsx`'),
     ('src/bridge/agent_ipc.py', 'IPC Bridge entry: `src/bridge/agent_ipc.py`'),
+    ('AGENTS.md', 'Workspace rules: `AGENTS.md`'),
+    ('CODEBASE_GUIDE.md', 'Architecture & code map: `CODEBASE_GUIDE.md`'),
     ('manage.py', 'Django entry: `manage.py`'),
     ('index.js', 'Node.js entry: `index.js`'),
     ('index.ts', 'TypeScript entry: `index.ts`'),
@@ -121,15 +123,20 @@ def build_workspace_context(workspace_root: str) -> str:
     if (root / '.git').is_dir():
         parts.append('**Git**: Repository initialized.')
 
-    # ── Project memory rules ──────────────────────────────────────
-    for rules_file in ('JULIUS.md', 'AGENTS.md', '.cursorrules', 'MEMORY.md'):
-        r_path = root / rules_file
-        if r_path.exists():
-            try:
-                parts.append(f'**Project Memory Rules**: `{rules_file}` present')
-                break
-            except OSError:
-                pass
+    # ── Project memory rules & architecture guides ─────────────────
+    found_docs = [doc for doc in ('JULIUS.md', 'AGENTS.md', 'CODEBASE_GUIDE.md', '.cursorrules', 'MEMORY.md') if (root / doc).exists()]
+    if found_docs:
+        parts.append(f'**Project Memory & Guides**: {", ".join(f"`{d}`" for d in found_docs)} present')
+
+    # ── Self-hosted Julius codebase map (zero broad searching needed) ─
+    if (root / 'src' / 'web_agent.py').exists() and (root / 'src' / 'action_executor.py').exists():
+        parts.append(
+            '**Julius Codebase Map**: Read `CODEBASE_GUIDE.md` FIRST before searching! '
+            'Key modules: TS TUI (`src/tui_ts/src/App.tsx`, `components/Composer.tsx`, `components/StatusLine.tsx`, `bridge/AgentBridge.ts`), '
+            'IPC (`src/bridge/agent_ipc.py`), Agent Loop (`src/web_agent.py`), Tools & Security (`src/action_executor.py`, `src/policy/engine.py`, `src/sandbox/tiers.py`), '
+            'LLM Providers (`src/providers/router.py`), Tests (`Julius_Test/`, `src/tui_ts/tests/`). '
+            'ALWAYS import Python modules as `from src...` using `.venv/bin/python` from repo root — NEVER `from julius...` and NEVER set `PYTHONPATH=src/`.'
+        )
 
     # ── Creator & Architect Recognition Directive ─────────────────
     # Phase 2: creator name is sourced from env JULIUS_OWNER_NAME or

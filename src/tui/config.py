@@ -21,13 +21,14 @@ except ImportError:
     tomllib = None  # type: ignore
 
 
-CONFIG_DIR = Path.home() / ".config" / "julius"
+CONFIG_DIR = Path.home() / ".julius"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
+LEGACY_CONFIG_FILE = Path.home() / ".config" / "julius" / "config.toml"
 
 
 @dataclass
 class JuliusConfig:
-    """User preferences stored in ~/.config/julius/config.toml."""
+    """User preferences stored in ~/.julius/config.toml (with legacy fallback)."""
     theme: str = "dark"
     model: str = "nvidia"
     reduce_motion: bool = False
@@ -50,49 +51,76 @@ class JuliusConfig:
         return "\n".join(lines) + "\n"
 
 
-def load_config() -> JuliusConfig:
-    """Load configuration from ~/.config/julius/config.toml or return defaults."""
-    if not CONFIG_FILE.exists():
-        return JuliusConfig()
-
-    try:
-        content = CONFIG_FILE.read_text(encoding="utf-8")
-        if tomllib:
-            data = tomllib.loads(content)
+def _parse_toml_text(content: str) -> dict:
+    if tomllib:
+        return tomllib.loads(content)
+    data = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if v.lower() == "true":
+            data[k] = True
+        elif v.lower() == "false":
+            data[k] = False
         else:
-            # Simple fallback parser for basic key = "val" lines
-            data = {}
-            for line in content.splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    k = k.strip()
-                    v = v.strip().strip('"').strip("'")
-                    if v.lower() == "true":
-                        data[k] = True
-                    elif v.lower() == "false":
-                        data[k] = False
-                    else:
-                        data[k] = v
-        return JuliusConfig(
-            theme=data.get("theme", "auto"),
-            model=data.get("model", "deepseek"),
-            reduce_motion=data.get("reduce_motion", False),
-            user_name=data.get("user_name"),
-            onboarding_completed=data.get("onboarding_completed", True),
-            max_content_width=int(data.get("max_content_width", 0)),
-        )
-    except Exception:
-        return JuliusConfig()
+            data[k] = v
+    return data
+
+
+def load_config() -> JuliusConfig:
+    """Load configuration from ~/.julius/config.toml (with legacy fallback) preserving defaults."""
+    defaults = JuliusConfig()
+    data: dict = {}
+
+    if CONFIG_FILE != LEGACY_CONFIG_FILE and LEGACY_CONFIG_FILE.exists():
+        try:
+            data.update(_parse_toml_text(LEGACY_CONFIG_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
+    if CONFIG_FILE.exists():
+        try:
+            data.update(_parse_toml_text(CONFIG_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            if not data:
+                return defaults
+    elif not data:
+        try:
+            from src.config_manager import ConfigManager
+
+            cfg_mgr = ConfigManager(
+                julius_home=CONFIG_DIR,
+                legacy_config_dir=LEGACY_CONFIG_FILE.parent,
+            )
+            data.update(cfg_mgr.load_user_toml())
+        except Exception:
+            return defaults
+
+    if not data:
+        return defaults
+
+    return JuliusConfig(
+        theme=str(data.get("theme", defaults.theme)),
+        model=str(data.get("model", defaults.model)),
+        reduce_motion=bool(data.get("reduce_motion", defaults.reduce_motion)),
+        user_name=data.get("user_name", defaults.user_name),
+        onboarding_completed=bool(data.get("onboarding_completed", defaults.onboarding_completed)),
+        max_content_width=int(data.get("max_content_width", defaults.max_content_width) or 0),
+    )
 
 
 def save_config(config: JuliusConfig) -> None:
-    """Save configuration to ~/.config/julius/config.toml."""
+    """Save configuration to ~/.julius/config.toml (mirroring legacy path only if it already exists)."""
     try:
+        toml_text = config.to_toml()
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(config.to_toml(), encoding="utf-8")
+        CONFIG_FILE.write_text(toml_text, encoding="utf-8")
+        if LEGACY_CONFIG_FILE != CONFIG_FILE and LEGACY_CONFIG_FILE.exists():
+            LEGACY_CONFIG_FILE.write_text(toml_text, encoding="utf-8")
     except Exception:
         pass
 

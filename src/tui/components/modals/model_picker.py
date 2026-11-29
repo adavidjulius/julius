@@ -14,6 +14,8 @@ from textual.screen import ModalScreen
 from textual.widgets import Label, OptionList
 from textual.widgets.option_list import Option
 
+from src.constants.defaults import BUILTIN_DEFAULT_MODELS, BUILTIN_LEGACY_MODELS
+
 
 def _has_api_key(model_id: str) -> bool:
     """Check if model has an active API key or valid credentials configured."""
@@ -22,9 +24,11 @@ def _has_api_key(model_id: str) -> bool:
         mid.startswith("nvidia")
         or mid.startswith("moonshotai/")
         or mid.startswith("google/gemma")
+        or mid.startswith("minimaxai/")
         or "nemotron" in mid
         or "kimi-k3" in mid
         or "gemma-4" in mid
+        or "minimax" in mid
     ):
         return bool(os.getenv("NVIDIA_API_KEY") or os.getenv("NVIDIA_NIM_API_KEY"))
     if mid in ("openai", "chatgpt") or mid.startswith("gpt-") or mid.startswith("o3-"):
@@ -44,26 +48,9 @@ def _has_api_key(model_id: str) -> bool:
     return False
 
 
-_DEFAULT_MODELS: List[Tuple[str, str, str]] = [
-    ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro", "NVIDIA NIM · 1M Context VLM · SOTA coding, reasoning & tool execution"),
-    ("google/gemma-4-31b-it", "Gemma 4 31B IT", "NVIDIA NIM · 31B Instruction-Tuned · Expressive writing, dialogue & speech"),
-    ("nvidia/nemotron-3-ultra-550b-a55b", "Nemotron 3 Ultra 550B", "NVIDIA NIM · 550B Flagship Reasoning & Tools (Free 1,000 Credits)"),
-    ("nvidia/nemotron-3.5-lightning-30b-a3b", "Nemotron 3.5 Lightning 30B", "NVIDIA NIM · Fast 30B Tool Calling Specialist (Free)"),
-    ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "Nemotron 3 Nano Omni 30B", "NVIDIA NIM · High-Speed Reasoning & Tool Calling (Free)"),
-    ("nvidia/nemotron-3.5-bolt-e4b", "Nemotron 3.5 Bolt", "NVIDIA NIM · Ultra-Low Latency Agent & Tool Calling (Free)"),
-    ("nvidia/nemotron-3.5-super-vl-120b-a12b", "Nemotron 3.5 Super VL 120B", "NVIDIA NIM · Vision-Language 120B Flagship with Tools (Free)"),
-    ("nvidia", "NVIDIA NIM Auto-Select", "NVIDIA NIM Free API · Dynamic Flagship Specialist Routing"),
-]
+_DEFAULT_MODELS: List[Tuple[str, str, str]] = list(BUILTIN_DEFAULT_MODELS)
 
-_LEGACY_ALL_MODELS: List[Tuple[str, str, str]] = [
-    ("deepseek", "DeepSeek-R1", "Deep multi-stage reasoning & architecture"),
-    ("chatgpt", "ChatGPT o3-mini", "High-accuracy code generation & synthesis"),
-    ("grok", "Grok-3", "Fast real-time logic and shell operations"),
-    ("gemini", "Google AI API", "Multimodal perception & long-context"),
-    ("kimi", "Moonshot Kimi K3", "Long-context reasoning & math specialist"),
-    ("perplexity", "Perplexity Sonar", "Live web search & grounded citations"),
-    ("ollama", "Ollama Local", "Local inference & open models"),
-]
+_LEGACY_ALL_MODELS: List[Tuple[str, str, str]] = list(BUILTIN_LEGACY_MODELS)
 
 
 class _ModelsList(list):

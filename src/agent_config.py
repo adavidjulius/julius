@@ -12,6 +12,17 @@ from pathlib import Path
 from typing import Any, Literal, Union
 from urllib.parse import urlparse
 
+from src.constants.defaults import (
+    DEFAULT_BASH_TIMEOUT_S,
+    DEFAULT_CLI_MAX_STEPS,
+    DEFAULT_DOCKER_MEMORY_LIMIT,
+    DEFAULT_MAX_BASH_OUTPUT_CHARS,
+    DEFAULT_MAX_FILE_READ_LINES,
+    DEFAULT_RESPONSE_TIMEOUT_S,
+    DEFAULT_RETRY_BACKOFF_BASE,
+    DEFAULT_RETRY_LIMIT,
+)
+
 
 ProviderName = Union[
     Literal[
@@ -170,323 +181,21 @@ def get_default_provider() -> ProviderName:
     return "nvidia"
 
 
-# ── Connector Registry & Integrity Helpers (Stat-Cached <0.1ms) ────────────────
-
-_CONNECTOR_JSON_CACHE: dict[str, dict[str, Any]] = {}
-
-
-def get_connectors_root() -> Path:
-    """Return user connector installation root (overridable via JULIUS_CONNECTORS_DIR)."""
-    override = os.getenv("JULIUS_CONNECTORS_DIR", "").strip()
-    if override:
-        return Path(override).expanduser().resolve()
-    return (Path.home() / ".julius" / "connectors").resolve()
-
-
-def read_dotenv_value(key: str) -> str:
-    """Read a key from ~/.julius/.env without requiring a process restart."""
-    if not key:
-        return ""
-    julius_home = Path(os.getenv("JULIUS_HOME", "").strip() or (Path.home() / ".julius")).expanduser()
-    env_file = julius_home / ".env"
-    if not env_file.is_file():
-        return ""
-    try:
-        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            if k.strip() == key:
-                val = v.strip()
-                if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
-                    val = val[1:-1]
-                return val
-    except OSError:
-        return ""
-    return ""
-
-
-def is_loopback_endpoint(endpoint: str) -> bool:
-    """Return True when endpoint points strictly to loopback (localhost/127.0.0.0/8/::1/::ffff:127.x)."""
-    import ipaddress
-    try:
-        host = (urlparse(str(endpoint)).hostname or "").lower().strip("[]").split("%", 1)[0]
-        if host == "localhost":
-            return True
-        ip_obj = ipaddress.ip_address(host)
-        if getattr(ip_obj, "ipv4_mapped", None) is not None:
-            return ip_obj.ipv4_mapped.is_loopback
-        return ip_obj.is_loopback
-    except Exception:
-        return False
-
-
-def _is_safe_rel_path(rel_path: str) -> bool:
-    if not rel_path or rel_path.startswith(("/", "\\")) or (len(rel_path) >= 2 and rel_path[1] == ":"):
-        return False
-    parts = rel_path.replace("\\", "/").split("/")
-    return not any(p in ("", "..") for p in parts)
-
-
-def _load_connector_json_cached(path: Path) -> dict[str, Any]:
-    cache_key_str = str(path)
-    try:
-        st = path.stat()
-        stat_sig = (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
-    except OSError:
-        _CONNECTOR_JSON_CACHE.pop(cache_key_str, None)
-        return {}
-    cached = _CONNECTOR_JSON_CACHE.get(cache_key_str)
-    if cached and cached.get("sig") == stat_sig:
-        return cached["data"]
-    try:
-        parsed = _json.loads(path.read_text(encoding="utf-8"))
-        data = parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        data = {}
-    _CONNECTOR_JSON_CACHE[cache_key_str] = {"sig": stat_sig, "data": data}
-    return data
-
-
-def _resolve_manifest_and_dir(
-    root: Path,
-    cid: str,
-    rec: dict[str, Any],
-) -> tuple[Optional[Path], dict[str, Any]]:
-    """Resolve install directory and connector manifest across nested or flat layouts."""
-    inline_manifest = rec.get("manifest") if isinstance(rec.get("manifest"), dict) else None
-
-    candidate_paths: list[Path] = []
-    explicit_install_dir = rec.get("install_dir")
-    if explicit_install_dir:
-        candidate_paths.append(Path(str(explicit_install_dir)) / "connector.json")
-    raw_path = rec.get("path")
-    if raw_path:
-        p_obj = Path(str(raw_path)).expanduser()
-        candidate_paths.append((p_obj / "connector.json") if p_obj.is_dir() or not str(raw_path).endswith(".json") else p_obj)
-    raw_mpath = rec.get("manifest_path")
-    if raw_mpath and _is_safe_rel_path(str(raw_mpath)):
-        candidate_paths.append(root / str(raw_mpath))
-    candidate_paths.append(root / "packages" / cid / "connector.json")
-    candidate_paths.append(root / cid / "connector.json")
-
-    resolved_file: Optional[Path] = None
-    for cand in candidate_paths:
-        try:
-            if cand.is_file():
-                resolved_file = cand.resolve()
-                break
-        except OSError:
-            continue
-
-    manifest_data: dict[str, Any] = {}
-    if inline_manifest:
-        manifest_data = inline_manifest
-    elif resolved_file is not None:
-        manifest_data = _load_connector_json_cached(resolved_file)
-
-    install_dir: Optional[Path] = None
-    if explicit_install_dir and Path(str(explicit_install_dir)).is_dir():
-        install_dir = Path(str(explicit_install_dir)).resolve()
-    elif resolved_file is not None:
-        install_dir = resolved_file.parent
-    elif (root / "packages" / cid).is_dir():
-        install_dir = (root / "packages" / cid).resolve()
-    elif (root / cid).is_dir():
-        install_dir = (root / cid).resolve()
-
-    return install_dir, manifest_data
-
-
-def normalize_provider_spec(manifest: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Normalize both nested (capabilities.provider) and top-level provider manifest schemas."""
-    if not isinstance(manifest, dict):
-        return None
-    caps = manifest.get("capabilities") or {}
-    nested = caps.get("provider") if isinstance(caps, dict) else None
-    raw_spec: dict[str, Any] = dict(nested) if isinstance(nested, dict) else {}
-
-    # Fallback to top-level provider keys if manifest uses a flat layout
-    if not raw_spec and any(k in manifest for k in ("endpoint", "protocol", "models")):
-        raw_spec = dict(manifest)
-
-    if not raw_spec:
-        return None
-
-    raw_ep = raw_spec.get("endpoint") or manifest.get("endpoint")
-    models_path = (
-        raw_spec.get("models_endpoint")
-        or raw_spec.get("models_path")
-        or manifest.get("models_endpoint")
-        or manifest.get("models_path")
-        or ""
-    )
-    if isinstance(raw_ep, dict):
-        endpoint_url = str(raw_ep.get("base_url") or raw_ep.get("url") or "").strip()
-        if not models_path:
-            models_path = str(raw_ep.get("models_path") or raw_ep.get("models_endpoint") or "").strip()
-    else:
-        endpoint_url = str(raw_ep or raw_spec.get("base_url") or "").strip()
-
-    if not endpoint_url:
-        return None
-
-    models_list = raw_spec.get("models")
-    if not isinstance(models_list, list):
-        models_list = manifest.get("models") if isinstance(manifest.get("models"), list) else []
-
-    raw_lifecycle = raw_spec.get("lifecycle")
-    if not isinstance(raw_lifecycle, dict):
-        raw_lifecycle = manifest.get("lifecycle")
-    lifecycle: dict[str, Any] | None = None
-    if isinstance(raw_lifecycle, dict):
-        lc_out: dict[str, Any] = {}
-        start_cmd = raw_lifecycle.get("start_command")
-        if isinstance(start_cmd, list) and start_cmd:
-            lc_out["start_command"] = [str(x) for x in start_cmd]
-        stop_cmd = raw_lifecycle.get("stop_command")
-        if isinstance(stop_cmd, list) and stop_cmd:
-            lc_out["stop_command"] = [str(x) for x in stop_cmd]
-        health_ms = raw_lifecycle.get("health_timeout_ms")
-        if isinstance(health_ms, (int, float)) and health_ms > 0:
-            lc_out["health_timeout_ms"] = int(health_ms)
-        if lc_out:
-            lifecycle = lc_out
-
-    return {
-        "protocol": str(raw_spec.get("protocol") or manifest.get("protocol") or "openai-compat").strip().lower(),
-        "endpoint": endpoint_url,
-        "models_endpoint": str(models_path or "").strip(),
-        "default_model": str(raw_spec.get("default_model") or manifest.get("default_model") or "").strip(),
-        "api_key_env": str(raw_spec.get("api_key_env") or manifest.get("api_key_env") or "").strip(),
-        "models": models_list,
-        "lifecycle": lifecycle,
-    }
-
-
-def load_installed_connectors(enabled_only: bool = True) -> dict[str, dict[str, Any]]:
-    """Load installed connector records from ~/.julius/connectors/installed.json across nested or flat dirs."""
-    root = get_connectors_root()
-    raw = _load_connector_json_cached(root / "installed.json")
-    connectors = raw.get("connectors", {})
-    if not isinstance(connectors, dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for cid, rec in connectors.items():
-        if not isinstance(rec, dict):
-            continue
-        if enabled_only and not rec.get("enabled", True):
-            continue
-        norm_cid = str(cid).strip()
-        entry = dict(rec)
-        install_dir, manifest_data = _resolve_manifest_and_dir(root, norm_cid, entry)
-        if manifest_data and not entry.get("manifest"):
-            entry["manifest"] = manifest_data
-        if install_dir is not None and not entry.get("install_dir"):
-            entry["install_dir"] = str(install_dir)
-        out[norm_cid] = entry
-    return out
-
-
-_BUILTIN_PROVIDER_ALIASES: frozenset[str] = frozenset({
-    "nvidia", "nvidia-nim", "nemotron", "openai", "chatgpt", "anthropic", "claude",
-    "gemini", "google", "grok", "xai", "moonshot", "kimi", "deepseek",
-    "perplexity", "ollama", "llama", "openai_compat", "default",
-})
-
-
-def resolve_connector_model(
-    model_or_provider: str,
-    extra_models: Optional[dict[str, list[dict[str, Any]]]] = None,
-) -> Optional[tuple[str, Optional[str]]]:
-    """Resolve link:<id>/<model>, connector:<id>/<model>, or any bare model ID belonging to an enabled connector."""
-    text = str(model_or_provider or "").strip()
-    if not text:
-        return None
-    low = text.lower()
-    if low.startswith("link:") or low.startswith("connector:"):
-        prefix_len = 5 if low.startswith("link:") else 10
-        body = text[prefix_len:].strip()
-        if not body:
-            return None
-        if "/" in body:
-            cid, model_id = body.split("/", 1)
-            return cid.lower().strip(), (model_id.strip() or None)
-        return body.lower().strip(), None
-
-    if low in _BUILTIN_PROVIDER_ALIASES:
-        return None
-
-    installed = load_installed_connectors(enabled_only=True)
-    for cid, rec in installed.items():
-        manifest = rec.get("manifest") or {}
-        prov_spec = normalize_provider_spec(manifest)
-        if not prov_spec:
-            continue
-        cand_items: list[dict[str, Any]] = []
-        if extra_models and cid in extra_models:
-            cand_items.extend(extra_models[cid])
-        cand_items.extend([m for m in prov_spec.get("models", []) if isinstance(m, dict)])
-        for m in cand_items:
-            mid = str(m.get("id") or "").strip()
-            if mid and mid.lower() == low:
-                return cid.lower(), mid
-        def_m = str(prov_spec.get("default_model") or "").strip()
-        if def_m and def_m.lower() == low:
-            return cid.lower(), def_m
-    return None
-
-
-def verify_connector_lock(connector_id: str) -> tuple[bool, str]:
-    """Verify locked file SHA-256 digests; allow unsealed declarative HTTP providers when unpinned in lock.json."""
-    root = get_connectors_root()
-    installed = load_installed_connectors(enabled_only=False)
-    rec = installed.get(connector_id)
-    if not rec:
-        return False, f"Connector '{connector_id}' is not installed."
-    lock_raw = _load_connector_json_cached(root / "lock.json")
-    lock_connectors = lock_raw.get("connectors", {})
-    expected_map = lock_connectors.get(connector_id) if isinstance(lock_connectors, dict) else None
-
-    # Fallback check against non-empty SHA-256 digests embedded inside rec["files"] if lock.json lacks an entry
-    if not isinstance(expected_map, dict) or not expected_map:
-        inline_files = rec.get("files") if isinstance(rec.get("files"), dict) else {}
-        non_empty_hashes = {
-            str(k): str(v) for k, v in inline_files.items()
-            if isinstance(v, str) and len(v.strip()) == 64 and all(c in "0123456789abcdefABCDEF" for c in v.strip())
-        }
-        if non_empty_hashes:
-            expected_map = non_empty_hashes
-        else:
-            manifest = rec.get("manifest") or {}
-            kind = str(manifest.get("kind") or rec.get("kind") or "").lower()
-            caps = manifest.get("capabilities") or {}
-            has_code_exec = bool(caps.get("worker") or caps.get("mcp"))
-            if (kind == "provider" or normalize_provider_spec(manifest) is not None) and not has_code_exec:
-                install_dir = Path(str(rec.get("install_dir") or ""))
-                if (install_dir / "connector.json").is_file() or bool(rec.get("manifest")):
-                    return True, "OK (unsealed provider manifest)"
-            return False, f"Missing lock.json digest entries for '{connector_id}'."
-
-    install_dir = Path(str(rec.get("install_dir", "")))
-    if not install_dir.is_dir():
-        return False, f"Install directory missing for '{connector_id}'."
-    resolved_root = install_dir.resolve()
-    for rel_path, expected_hex in expected_map.items():
-        if not _is_safe_rel_path(str(rel_path)):
-            return False, f"Unsafe path '{rel_path}' in lock.json for '{connector_id}'."
-        target = (install_dir / str(rel_path)).resolve()
-        try:
-            target.relative_to(resolved_root)
-        except ValueError:
-            return False, f"Path escape detected for '{rel_path}' in '{connector_id}'."
-        if not target.is_file():
-            return False, f"Missing locked file '{rel_path}' for '{connector_id}'."
-        actual_hex = hashlib.sha256(target.read_bytes()).hexdigest()
-        if actual_hex.lower() != str(expected_hex).lower():
-            return False, f"SHA-256 checksum mismatch on '{connector_id}/{rel_path}'."
-    return True, "OK"
+# ── Connector Registry & Integrity Helpers (Forwarded from ConnectorManager) ──
+from src.connectors.manager import (  # noqa: E402
+    _BUILTIN_PROVIDER_ALIASES,
+    _CONNECTOR_JSON_CACHE,
+    _is_safe_rel_path,
+    _load_connector_json_cached,
+    _resolve_manifest_and_dir,
+    get_connectors_root,
+    is_loopback_endpoint,
+    load_installed_connectors,
+    normalize_provider_spec,
+    read_dotenv_value,
+    resolve_connector_model,
+    verify_connector_lock,
+)
 
 
 # Dataclass holding all configuration settings for the autonomous WebAgent
@@ -503,13 +212,13 @@ class AgentConfig:
 
     # ── Agent Loop ────────────────────────────────────────────────
     # Maximum steps per task (0 denotes unlimited until completed)
-    max_steps: int = 0  # 0 denotes unlimited iterations until the job completes
+    max_steps: int = DEFAULT_CLI_MAX_STEPS  # 0 denotes unlimited iterations until the job completes
     # Maximum seconds to wait for LLM response
-    response_timeout: int = int(os.getenv("LOCAL_LLM_TIMEOUT", "300"))  # generous timeout for local LAN 9B model
+    response_timeout: int = int(os.getenv("LOCAL_LLM_TIMEOUT", str(DEFAULT_RESPONSE_TIMEOUT_S)))  # generous timeout for local LAN 9B model
     # Number of times to retry failed LLM queries
-    retry_limit: int = 2  # retries per LLM request on failure
+    retry_limit: int = DEFAULT_RETRY_LIMIT  # retries per LLM request on failure
     # Base multiplier for exponential retry backoff delays
-    retry_backoff_base: float = 2.0  # exponential backoff multiplier
+    retry_backoff_base: float = DEFAULT_RETRY_BACKOFF_BASE  # exponential backoff multiplier
 
     # ── Safety ────────────────────────────────────────────────────
     # Require human confirmation before executing any tool actions
@@ -529,17 +238,17 @@ class AgentConfig:
     # Workspace root directory where actions are permitted
     allowed_directory: str = '.'  # workspace root; actions are sandboxed here
     # Maximum lines of a file to return in observation prompt
-    max_file_read_lines: int = 500  # limit file reads to prevent huge context
+    max_file_read_lines: int = DEFAULT_MAX_FILE_READ_LINES  # limit file reads to prevent huge context
     # Maximum characters of terminal output to return in observation prompt
-    max_bash_output_chars: int = 8000  # truncate bash output
+    max_bash_output_chars: int = DEFAULT_MAX_BASH_OUTPUT_CHARS  # truncate bash output
     # Maximum seconds before a bash command execution times out
-    bash_timeout: int = 60  # seconds per bash command (prevents premature timeouts on builds/tests)
+    bash_timeout: int = DEFAULT_BASH_TIMEOUT_S  # seconds per bash command (prevents premature timeouts on builds/tests)
 
     # ── Sandbox (Phase 2) ─────────────────────────────────────────
     # Whether to isolate execution inside a Docker container
     use_docker_sandbox: bool = False       # Docker sandbox disabled — run commands directly
     # Memory cap for Docker container
-    docker_memory_limit: str = '512m'      # container memory cap (e.g. '256m', '1g')
+    docker_memory_limit: str = DEFAULT_DOCKER_MEMORY_LIMIT      # container memory cap (e.g. '256m', '1g')
     # List of subdirectories allowed for strict write access
     strict_write_paths: list = field(default_factory=list)  # allowlisted write sub-dirs
 
@@ -629,6 +338,105 @@ class AgentConfig:
 
     # Method to verify if a filesystem path is permitted for agent operations
     def is_path_allowed(self, path: str) -> bool:
-        """All paths allowed — no workspace sandboxing."""
-        # Return True allowing access across local workspace
-        return True
+        """Verify path resolves safely inside allowed_directory or strict_write_paths via PathGuard."""
+        if not path or not str(path).strip():
+            return False
+        from src.security.path_guard import PathGuard
+
+        guard = PathGuard(
+            workspace_root=self.allowed_directory,
+            strict_write_paths=self.strict_write_paths,
+            host_access_allowed=False,
+            role="developer",
+        )
+        return guard.is_path_allowed(path, mode="write" if self.strict_write_paths else "read", block_sensitive=True)
+
+    @property
+    def model_config(self) -> Any:
+        """Cohesive ModelConfig view backed by this AgentConfig instance."""
+        from src.config_manager import ModelConfig
+        return ModelConfig(provider=str(self.provider), model=str(self.provider))
+
+    @property
+    def loop_config(self) -> Any:
+        """Cohesive LoopConfig view backed by this AgentConfig instance."""
+        from src.config_manager import LoopConfig
+        return LoopConfig(
+            max_steps=self.max_steps,
+            response_timeout=self.response_timeout,
+            retry_limit=self.retry_limit,
+            retry_backoff_base=self.retry_backoff_base,
+            bash_timeout=self.bash_timeout,
+            max_file_read_lines=self.max_file_read_lines,
+            max_bash_output_chars=self.max_bash_output_chars,
+            enable_self_healing=self.enable_self_healing,
+            self_heal_attempts=self.self_heal_attempts,
+            screenshot_mode=self.screenshot_mode,
+            use_perception=self.use_perception,
+            verbose=self.verbose,
+        )
+
+    @property
+    def sandbox_config(self) -> Any:
+        """Cohesive SandboxConfig view backed by this AgentConfig instance."""
+        from src.config_manager import SandboxConfig
+        return SandboxConfig(
+            allowed_directory=self.allowed_directory,
+            confirm_actions=self.confirm_actions,
+            confirm_destructive_only=self.confirm_destructive_only,
+            confirm_writes=self.confirm_writes,
+            deferred_writes=self.deferred_writes,
+            headless=self.headless,
+            profile_dir=self.profile_dir,
+            abort_hotkey=self.abort_hotkey,
+            enable_pyautogui_failsafe=self.enable_pyautogui_failsafe,
+            use_docker_sandbox=self.use_docker_sandbox,
+            docker_memory_limit=self.docker_memory_limit,
+            strict_write_paths=list(self.strict_write_paths) if self.strict_write_paths else None,
+        )
+
+    @classmethod
+    def from_subconfigs(
+        cls,
+        *,
+        model_config: Any = None,
+        loop_config: Any = None,
+        sandbox_config: Any = None,
+        **overrides: Any,
+    ) -> "AgentConfig":
+        """Construct an AgentConfig cleanly from typed sub-configs plus overrides."""
+        kwargs: dict[str, Any] = {}
+        if model_config is not None:
+            kwargs["provider"] = model_config.provider
+        if loop_config is not None:
+            kwargs.update(
+                max_steps=loop_config.max_steps,
+                response_timeout=loop_config.response_timeout,
+                retry_limit=loop_config.retry_limit,
+                retry_backoff_base=loop_config.retry_backoff_base,
+                bash_timeout=loop_config.bash_timeout,
+                max_file_read_lines=loop_config.max_file_read_lines,
+                max_bash_output_chars=loop_config.max_bash_output_chars,
+                enable_self_healing=loop_config.enable_self_healing,
+                self_heal_attempts=loop_config.self_heal_attempts,
+                screenshot_mode=loop_config.screenshot_mode,
+                use_perception=loop_config.use_perception,
+                verbose=loop_config.verbose,
+            )
+        if sandbox_config is not None:
+            kwargs.update(
+                allowed_directory=sandbox_config.allowed_directory,
+                confirm_actions=sandbox_config.confirm_actions,
+                confirm_destructive_only=sandbox_config.confirm_destructive_only,
+                confirm_writes=sandbox_config.confirm_writes,
+                deferred_writes=sandbox_config.deferred_writes,
+                headless=sandbox_config.headless,
+                profile_dir=sandbox_config.profile_dir or _resolve_default_dir("browser_profile"),
+                abort_hotkey=sandbox_config.abort_hotkey,
+                enable_pyautogui_failsafe=sandbox_config.enable_pyautogui_failsafe,
+                use_docker_sandbox=sandbox_config.use_docker_sandbox,
+                docker_memory_limit=sandbox_config.docker_memory_limit,
+                strict_write_paths=list(sandbox_config.strict_write_paths or []),
+            )
+        kwargs.update(overrides)
+        return cls(**kwargs)

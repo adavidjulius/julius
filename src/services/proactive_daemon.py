@@ -15,11 +15,12 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .system_controller import get_system_controller, SystemVitals
 
@@ -240,13 +241,19 @@ class ProactiveDaemon:
         return self.alerts_history[-limit:]
 
 
-# Global singleton instance
-_proactive_daemon: Optional[ProactiveDaemon] = None
+# Scoped daemon cache keyed by (resolved_workspace_root, user_id) to prevent multi-user leakage
+_proactive_daemons: Dict[Tuple[str, str], ProactiveDaemon] = {}
+_proactive_daemon_lock = threading.Lock()
 
 
-def get_proactive_daemon(workspace: str = ".") -> ProactiveDaemon:
-    """Get or create the global ProactiveDaemon."""
-    global _proactive_daemon
-    if _proactive_daemon is None:
-        _proactive_daemon = ProactiveDaemon(workspace_root=workspace)
-    return _proactive_daemon
+def get_proactive_daemon(workspace: str = ".", user_id: Optional[str | int] = None) -> ProactiveDaemon:
+    """Get or create a ProactiveDaemon scoped strictly to (workspace_root, user_id)."""
+    resolved_ws = str(Path(workspace or ".").resolve())
+    uid_key = str(user_id) if user_id not in (None, "") else "local"
+    cache_key = (resolved_ws, uid_key)
+    with _proactive_daemon_lock:
+        daemon = _proactive_daemons.get(cache_key)
+        if daemon is None:
+            daemon = ProactiveDaemon(workspace_root=resolved_ws)
+            _proactive_daemons[cache_key] = daemon
+        return daemon

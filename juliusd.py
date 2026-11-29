@@ -14,9 +14,13 @@ from pathlib import Path
 script_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(script_dir))
 
+from src.bootstrap.runtime import bootstrap_runtime, resolve_workspace
+from src.constants.defaults import DEFAULT_DAEMON_INTERVAL_S
 from src.platform_compat import python_executable
 from src.security.daemon_hardening import enforce_loopback_binding
 from src.services.proactive_daemon import get_proactive_daemon
+
+_BOOT = bootstrap_runtime(workspace=resolve_workspace(), inject_environ=True, ensure_stdio=True)
 
 def run_proactive_loop(workspace: str, interval: float):
     """Run proactive daemon monitoring loop in background thread."""
@@ -43,7 +47,7 @@ if __name__ == "__main__":
     # Start proactive heartbeat monitor in background
     proactive_thread = threading.Thread(
         target=run_proactive_loop,
-        args=(str(script_dir), 30.0),
+        args=(str(_BOOT.workspace), float(os.getenv("JULIUS_DAEMON_INTERVAL", str(DEFAULT_DAEMON_INTERVAL_S)))),
         daemon=True,
     )
     proactive_thread.start()

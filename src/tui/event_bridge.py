@@ -21,6 +21,7 @@ from .state import SessionState, ToolExecutionRecord
 from .components.message import AssistantMessage, UserMessage, ThinkingDot
 from .components.tool_summary import ToolSummary
 from ..agent_prompts import is_json_or_protocol
+from src.constants.defaults import DEFAULT_MAX_CONTEXT_TOKENS
 
 _EMOJI_MAP = {
     '✅': '[DONE]',
@@ -277,7 +278,10 @@ class EventBridge:
         # 8b. usage_update
         elif event_type == "usage_update":
             context_tokens = int(event.get("context_tokens", 0) or 0)
-            max_context_tokens = int(event.get("max_context_tokens", 131072) or 131072)
+            max_context_tokens = int(
+                event.get("max_context_tokens", getattr(self.state, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS))
+                or DEFAULT_MAX_CONTEXT_TOKENS
+            )
             turn_output_tokens = int(event.get("turn_output_tokens", 0) or 0)
             session_total_tokens = int(event.get("session_total_tokens", 0) or 0)
             is_estimated = bool(event.get("is_estimated", False))

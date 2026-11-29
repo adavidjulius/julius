@@ -18,6 +18,7 @@ Reinforced with:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -27,7 +28,12 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.db.pragmas import apply_production_pragmas
+
 logger = logging.getLogger(__name__)
+
+# Cap inline undo snapshots stored in SQLite session_files; larger blobs delegate to src/ledger.py
+INLINE_SNAPSHOT_MAX_BYTES = 128 * 1024
 
 # Maximum retries for SQLITE_BUSY errors
 _MAX_BUSY_RETRIES = 3
@@ -55,12 +61,10 @@ class ConnectionPool:
         self._write_count = 0
 
     def get_connection(self) -> sqlite3.Connection:
-        """Get a thread-local connection, creating one if needed."""
+        """Get a thread-local connection, creating one if needed with production WAL/busy pragmas."""
         if not hasattr(self._local, 'conn') or self._local.conn is None:
-            conn = sqlite3.connect(self._db_path, timeout=5.0)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            conn = sqlite3.connect(self._db_path, timeout=10.0)
+            apply_production_pragmas(conn)
             self._local.conn = conn
         return self._local.conn
 
@@ -154,7 +158,7 @@ class MemoryStorage:
         self._migrate_db()
 
     def _migrate_db(self) -> None:
-        """Apply schema migrations, adding project_id column to task_memory if missing."""
+        """Apply schema migrations across task_memory and session_files."""
         try:
             conn = self._pool.get_connection()
             with self._lock:
@@ -164,7 +168,15 @@ class MemoryStorage:
                 if 'project_id' not in columns:
                     logger.info("Storage Migration: Adding 'project_id' column to task_memory")
                     cursor.execute("ALTER TABLE task_memory ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default_project'")
-                    conn.commit()
+
+                cursor.execute("PRAGMA table_info(session_files)")
+                sf_cols = [col[1] for col in cursor.fetchall()]
+                if sf_cols:
+                    if 'pre_hash' not in sf_cols:
+                        cursor.execute("ALTER TABLE session_files ADD COLUMN pre_hash TEXT DEFAULT ''")
+                    if 'ledger_action_id' not in sf_cols:
+                        cursor.execute("ALTER TABLE session_files ADD COLUMN ledger_action_id TEXT DEFAULT ''")
+                conn.commit()
         except Exception as e:
             logger.error("Storage: Migration failed: %s", e)
 
@@ -174,8 +186,7 @@ class MemoryStorage:
             conn = self._pool.get_connection()
             with self._lock:
                 cursor = conn.cursor()
-                cursor.execute("PRAGMA journal_mode=WAL")
-                cursor.execute("PRAGMA foreign_keys=ON")
+                apply_production_pragmas(conn)
 
                 # Agent state (single row)
                 cursor.execute("""
@@ -306,6 +317,49 @@ class MemoryStorage:
                         failure_reason TEXT DEFAULT '',
                         timestamp REAL NOT NULL,
                         project_id TEXT NOT NULL DEFAULT 'default'
+                    )
+                """)
+
+                # Cross-surface session continuity (CLI, TUI, Web UI)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        session_id TEXT PRIMARY KEY,
+                        surface TEXT NOT NULL DEFAULT 'cli',
+                        workspace TEXT NOT NULL DEFAULT '',
+                        active_model TEXT NOT NULL DEFAULT '',
+                        mode TEXT NOT NULL DEFAULT 'auto',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    )
+                """)
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        stop_reason TEXT DEFAULT '',
+                        tools_summary TEXT DEFAULT '',
+                        tokens INTEGER DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                    )
+                """)
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS session_files (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        existed_before INTEGER NOT NULL DEFAULT 1,
+                        pre_hash TEXT DEFAULT '',
+                        pre_edit_content TEXT,
+                        ledger_action_id TEXT DEFAULT '',
+                        operation TEXT DEFAULT 'edit',
+                        created_at REAL NOT NULL,
+                        FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
                     )
                 """)
 
@@ -839,12 +893,333 @@ class MemoryStorage:
     def clear_all(self) -> None:
         conn = self._pool.get_connection()
         cursor = conn.cursor()
-        for table in ["working_memory_snapshots", "execution_graph_edges",
+        for table in ["session_files", "messages", "sessions",
+                       "working_memory_snapshots", "execution_graph_edges",
                        "execution_graph_nodes", "semantic_facts",
                        "episodic_notes", "conversation_summaries",
                        "conversation_turns", "task_memory", "agent_state"]:
             cursor.execute(f"DELETE FROM {table}")
         conn.commit()
+
+    # ── Cross-Surface Session Continuity CRUD ─────────────────────
+
+    @_with_retry
+    def upsert_session(
+        self,
+        session_id: str,
+        *,
+        surface: str = "cli",
+        workspace: str = "",
+        active_model: str = "",
+        mode: str = "auto",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = time.time()
+        conn = self._pool.get_connection()
+        with self._lock:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT session_id, surface, workspace, active_model, mode, metadata_json FROM sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                cursor.execute(
+                    """
+                    INSERT INTO sessions (session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        surface or "cli",
+                        workspace or "",
+                        active_model or "",
+                        mode or "auto",
+                        now,
+                        now,
+                        json.dumps(metadata or {}),
+                    ),
+                )
+            else:
+                new_surface = surface or existing[1]
+                new_workspace = workspace or existing[2]
+                new_model = active_model if active_model else existing[3]
+                new_mode = mode if mode else existing[4]
+                new_meta = json.dumps(metadata) if metadata is not None else existing[5]
+                cursor.execute(
+                    """
+                    UPDATE sessions
+                    SET surface = ?, workspace = ?, active_model = ?, mode = ?, updated_at = ?, metadata_json = ?
+                    WHERE session_id = ?
+                    """,
+                    (new_surface, new_workspace, new_model, new_mode, now, new_meta, session_id),
+                )
+            conn.commit()
+            self._pool.increment_write_count()
+
+    @_with_retry
+    def get_session_record(self, session_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._pool.get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json FROM sessions WHERE session_id = ?",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return {
+            "session_id": row[0],
+            "surface": row[1],
+            "workspace": row[2],
+            "active_model": row[3],
+            "mode": row[4],
+            "created_at": row[5],
+            "updated_at": row[6],
+            "metadata": json.loads(row[7] or "{}"),
+        }
+
+    @_with_retry
+    def list_sessions_records(self, limit: int = 20, surface: Optional[str] = None) -> List[Dict[str, Any]]:
+        conn = self._pool.get_connection()
+        cursor = conn.cursor()
+        if surface:
+            cursor.execute(
+                "SELECT session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json FROM sessions WHERE surface = ? ORDER BY updated_at DESC LIMIT ?",
+                (surface, int(limit)),
+            )
+        else:
+            cursor.execute(
+                "SELECT session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        rows = cursor.fetchall()
+        return [
+            {
+                "session_id": r[0],
+                "surface": r[1],
+                "workspace": r[2],
+                "active_model": r[3],
+                "mode": r[4],
+                "created_at": r[5],
+                "updated_at": r[6],
+                "metadata": json.loads(r[7] or "{}"),
+            }
+            for r in rows
+        ]
+
+    @_with_retry
+    def append_session_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        stop_reason: str = "",
+        tools_summary: str = "",
+        tokens: int = 0,
+    ) -> int:
+        now = time.time()
+        conn = self._pool.get_connection()
+        with self._lock:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,))
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    """
+                    INSERT INTO sessions (session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json)
+                    VALUES (?, 'cli', '', '', 'auto', ?, ?, '{}')
+                    """,
+                    (session_id, now, now),
+                )
+            else:
+                cursor.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+            cursor.execute(
+                """
+                INSERT INTO messages (session_id, role, content, stop_reason, tools_summary, tokens, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (session_id, role, content, stop_reason or "", tools_summary or "", int(tokens or 0), now),
+            )
+            msg_id = int(cursor.lastrowid or 0)
+            conn.commit()
+            self._pool.increment_write_count()
+            return msg_id
+
+    @_with_retry
+    def get_session_messages(self, session_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        conn = self._pool.get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, session_id, role, content, stop_reason, tools_summary, tokens, created_at
+            FROM messages
+            WHERE session_id = ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (session_id, int(limit)),
+        )
+        rows = cursor.fetchall()
+        return [
+            {
+                "id": r[0],
+                "session_id": r[1],
+                "role": r[2],
+                "content": r[3],
+                "stop_reason": r[4],
+                "tools_summary": r[5],
+                "tokens": r[6],
+                "created_at": r[7],
+            }
+            for r in rows
+        ]
+
+    @_with_retry
+    def clear_session_messages(self, session_id: str) -> None:
+        conn = self._pool.get_connection()
+        with self._lock:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            cursor.execute("DELETE FROM session_files WHERE session_id = ?", (session_id,))
+            conn.commit()
+            self._pool.increment_write_count()
+
+    @_with_retry
+    def record_session_file(
+        self,
+        session_id: str,
+        file_path: str,
+        *,
+        existed_before: bool = True,
+        pre_edit_content: Optional[str] = None,
+        operation: str = "edit",
+    ) -> int:
+        now = time.time()
+        pre_hash = ""
+        stored_content = pre_edit_content
+        ledger_action_id = ""
+
+        if existed_before:
+            raw_bytes: Optional[bytes] = None
+            if pre_edit_content is not None:
+                raw_bytes = pre_edit_content.encode("utf-8", errors="replace")
+            else:
+                p = Path(file_path)
+                if p.exists() and p.is_file():
+                    try:
+                        raw_bytes = p.read_bytes()
+                    except OSError:
+                        raw_bytes = None
+            if raw_bytes is not None:
+                pre_hash = hashlib.sha256(raw_bytes).hexdigest()
+                if len(raw_bytes) > INLINE_SNAPSHOT_MAX_BYTES:
+                    stored_content = None
+                    try:
+                        from src.ledger import Ledger
+
+                        ledger = Ledger(str(self.workspace_path))
+                        ledger_action_id = ledger.start_action("session_snapshot", f"session:{session_id}")
+                        ledger.snapshot_bytes(ledger_action_id, file_path, raw_bytes)
+                    except Exception as exc:
+                        logger.warning("Failed to delegate large snapshot to Ledger: %s", exc)
+                elif pre_edit_content is None:
+                    stored_content = raw_bytes.decode("utf-8", errors="replace")
+        else:
+            stored_content = None
+
+        conn = self._pool.get_connection()
+        with self._lock:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,))
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    """
+                    INSERT INTO sessions (session_id, surface, workspace, active_model, mode, created_at, updated_at, metadata_json)
+                    VALUES (?, 'cli', '', '', 'auto', ?, ?, '{}')
+                    """,
+                    (session_id, now, now),
+                )
+            cursor.execute(
+                """
+                INSERT INTO session_files (session_id, file_path, existed_before, pre_hash, pre_edit_content, ledger_action_id, operation, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    file_path,
+                    1 if existed_before else 0,
+                    pre_hash,
+                    stored_content,
+                    ledger_action_id,
+                    operation,
+                    now,
+                ),
+            )
+            row_id = int(cursor.lastrowid or 0)
+            conn.commit()
+            self._pool.increment_write_count()
+            return row_id
+
+    @_with_retry
+    def list_session_files(self, session_id: str) -> List[Dict[str, Any]]:
+        conn = self._pool.get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, session_id, file_path, existed_before, pre_hash, pre_edit_content, ledger_action_id, operation, created_at
+            FROM session_files
+            WHERE session_id = ?
+            ORDER BY id ASC
+            """,
+            (session_id,),
+        )
+        return [
+            {
+                "id": r[0],
+                "session_id": r[1],
+                "file_path": r[2],
+                "existed_before": bool(r[3]),
+                "pre_hash": r[4] or "",
+                "pre_edit_content": r[5],
+                "ledger_action_id": r[6] or "",
+                "operation": r[7],
+                "created_at": r[8],
+            }
+            for r in cursor.fetchall()
+        ]
+
+    @_with_retry
+    def pop_session_file(self, session_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._pool.get_connection()
+        with self._lock:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, session_id, file_path, existed_before, pre_hash, pre_edit_content, ledger_action_id, operation, created_at
+                FROM session_files
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (session_id,),
+            )
+            r = cursor.fetchone()
+            if not r:
+                return None
+            cursor.execute("DELETE FROM session_files WHERE id = ?", (r[0],))
+            conn.commit()
+            return {
+                "id": r[0],
+                "session_id": r[1],
+                "file_path": r[2],
+                "existed_before": bool(r[3]),
+                "pre_hash": r[4] or "",
+                "pre_edit_content": r[5],
+                "ledger_action_id": r[6] or "",
+                "operation": r[7],
+                "created_at": r[8],
+            }
 
     def health_check(self) -> Tuple[bool, str]:
         """

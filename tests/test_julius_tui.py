@@ -757,5 +757,48 @@ async def test_box_styling_no_background_bleed():
         assert composer.styles.border.top[0] == "round", "Composer must have rounded border"
 
 
+@pytest.mark.asyncio
+async def test_session_state_sync_controller_close_and_run_agent_flags(tmp_path):
+    """Verify SessionState <-> SessionManager sync, AgentController.close(), and run_agent --provider tracking."""
+    import asyncio
+    import run_agent
+    from src.memory.session_manager import SessionManager
+    from src.runtime.controller import AgentController
+    from src.security.context import SecurityContext
+    from src.tui.state import SessionState
+
+    args_def = run_agent.parse_args([])
+    assert isinstance(args_def.provider, str) and len(args_def.provider) > 0
+    assert args_def.provider_explicit is False
+    args_exp = run_agent.parse_args(["--provider", "deepseek"])
+    assert args_exp.provider == "deepseek"
+    assert args_exp.provider_explicit is True
+
+    sm = SessionManager(tmp_path)
+    sm.create_or_load_session("tui_sess_sync", surface="tui", active_model="deepseek", mode="auto")
+    sample = tmp_path / "sync_demo.txt"
+    sample.write_text("before_tui_edit", encoding="utf-8")
+
+    state = SessionState(session_id="tui_sess_sync", session_manager=sm, active_model="deepseek")
+    state.record_file_modification(str(sample))
+    sample.write_text("after_tui_edit", encoding="utf-8")
+    rolled = state.rollback_last_modification()
+    assert rolled is not None and sample.read_text(encoding="utf-8") == "before_tui_edit"
+
+    ctrl = AgentController(
+        workspace=tmp_path,
+        security_context=SecurityContext.for_local_cli(tmp_path),
+        emit=lambda *_a, **_k: None,
+        session_id="tui_sess_sync",
+        session_manager=sm,
+        persist_model_state=False,
+    )
+    ctrl.connector_manager.close = AsyncMock()
+    await ctrl.close()
+    assert ctrl.connector_manager.close.called
+    sm.storage._pool.close_all()
+
+
+
 
 

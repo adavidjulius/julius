@@ -232,3 +232,49 @@ time.sleep(10)
 
     assert "task-kill9" in ctx
     assert "Implemented RMSNorm class in harness.py, added test, have NOT yet verified it runs inside Docker" in ctx
+
+
+def test_session_manager_wal_ledger_snapshot_and_close_release(tmp_workspace):
+    """Verify WAL pragmas, >128KB Ledger delegation in session_files, and WebAgent.close() turn release."""
+    from src.memory.session_manager import SessionManager
+
+    sm = SessionManager(tmp_workspace)
+    conn = sm.storage._pool.get_connection()
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) >= 5000
+
+    sm.create_or_load_session("snap_sess", surface="cli", active_model="deepseek", mode="auto")
+    target = tmp_workspace / "big_blob.txt"
+    payload = "X" * 160_000
+    target.write_text(payload, encoding="utf-8")
+
+    sm.record_file_snapshot("snap_sess", str(target), existed_before=True, pre_edit_content=payload, operation="edit")
+    target.write_text("MUTATED", encoding="utf-8")
+
+    snaps = sm.list_file_snapshots("snap_sess")
+    assert len(snaps) == 1
+    assert snaps[0]["pre_edit_content"] is None
+    assert snaps[0]["ledger_action_id"]
+    assert len(snaps[0]["pre_hash"]) == 64
+
+    restored = sm.rollback_last_snapshot("snap_sess")
+    assert restored is not None
+    assert target.read_text(encoding="utf-8") == payload
+
+    agent = WebAgent(config=AgentConfig(allowed_directory=str(tmp_workspace)))
+    agent.current_working_state = TaskWorkingState(
+        task_id="turn_release_t1",
+        project_id=str(tmp_workspace.resolve()),
+        goal="Verify close releases claim",
+        current_plan="1. Claim turn\n2. Release on close",
+        last_known_good_state="Claimed turn",
+        status="in_progress",
+        last_updated=time.time(),
+    )
+    agent.working_state_mgr.save_working_state(agent.current_working_state)
+    agent.working_state_mgr.claim_turn("turn_release_t1")
+    asyncio.run(agent.close())
+    after = agent.working_state_mgr.get_working_state("turn_release_t1")
+    assert after is not None and after.time_suspended is None
+    sm.storage._pool.close_all()
+

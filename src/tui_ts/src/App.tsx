@@ -46,7 +46,25 @@ import {
   cleanThinkingLabel,
   stripThinkingPrefix,
   dedupeThoughtLines,
+  mergeThoughtLines,
+  mergeThoughtContent,
 } from './utils/thinkingFormat.js';
+
+function pauseThinkingState(prev: ActiveThinkingState | null): ActiveThinkingState | null {
+  if (!prev) return null;
+  const elapsed =
+    prev.isRunning && prev.startedAt
+      ? Math.max(0, (Date.now() - prev.startedAt) / 1000)
+      : 0;
+  const nextDur = (prev.durationS || 0) + elapsed;
+  return {
+    ...prev,
+    isRunning: false,
+    startedAt: undefined,
+    thoughtSealed: true,
+    durationS: nextDur > 0 ? nextDur : prev.durationS,
+  };
+}
 import {
   DOUBLE_CLICK_MS,
   SELECTION_HIGHLIGHT_CLEAR_MS,
@@ -211,6 +229,11 @@ export const App: React.FC<AppProps> = ({
       desc: 'NVIDIA NIM · 31B Instruction-Tuned · Expressive Writing, Docs & Spoken Voice',
     },
     {
+      id: 'minimaxai/minimax-m3.1-flash',
+      name: 'Minimax-M3.1-Flash',
+      desc: 'NVIDIA NIM · High-Speed Reasoning & Fast Multi-Modal Tool Execution',
+    },
+    {
       id: 'nvidia/nemotron-3-ultra-550b-a55b',
       name: 'Nemotron 3 Ultra 550B',
       desc: 'NVIDIA NIM Free · 550B Flagship Reasoning & Tools (1,000 Credits)',
@@ -348,6 +371,8 @@ export const App: React.FC<AppProps> = ({
     setCurrentTurnTools([]);
     setActiveThinking(null);
     setRunningAction('');
+    setTurnOutputTokens(0);
+    setIsTokenEstimated(false);
   };
 
   const cancelActiveTask = () => {
@@ -419,8 +444,16 @@ export const App: React.FC<AppProps> = ({
     const displayContent = defaultContent;
 
     const preservedThoughts = thinking?.thoughts && thinking.thoughts.length > 0
-      ? [...thinking.thoughts]
+      ? dedupeThoughtLines(thinking.thoughts)
       : undefined;
+
+    const finalThinkingDurationS = (() => {
+      const base = thinking?.durationS || 0;
+      if (thinking?.isRunning && thinking?.startedAt) {
+        return base + Math.max(0, (Date.now() - thinking.startedAt) / 1000);
+      }
+      return base > 0 ? base : undefined;
+    })();
 
     setMessages((prev) => [
       ...prev,
@@ -434,7 +467,7 @@ export const App: React.FC<AppProps> = ({
         thoughts: preservedThoughts,
         fullThought: thinking?.fullThought || (preservedThoughts ? preservedThoughts.join('\n') : undefined),
         workingSteps: thinking?.workingSteps && thinking.workingSteps.length > 0 ? [...thinking.workingSteps] : undefined,
-        thoughtDurationS: thinking?.durationS,
+        thoughtDurationS: finalThinkingDurationS,
         isCancelled,
         isError,
         interruptedReason: isCancelled ? undefined : options.errorReason,
@@ -586,6 +619,8 @@ export const App: React.FC<AppProps> = ({
             workingSteps: prev?.workingSteps || [],
             isRunning: true,
             durationS: prev?.durationS,
+            startedAt: prev?.isRunning && prev?.startedAt ? prev.startedAt : Date.now(),
+            thoughtSealed: prev?.thoughtSealed,
           }));
         }
       }
@@ -628,56 +663,52 @@ export const App: React.FC<AppProps> = ({
           const dynamicLabel = cleanThinkingLabel(cleanThought || thoughtText);
           if (cleanThought) {
             updateRunningAction('');
+            const wasSealed = Boolean(activeThinkingRef.current?.thoughtSealed);
             updateActiveThinking((prev) => {
-              const prevThoughts = prev?.thoughts || [];
-              const lastThought = prevThoughts.length > 0 ? (prevThoughts[prevThoughts.length - 1] || '') : '';
-
-              let updatedThoughts: string[];
-              if (!lastThought) {
-                updatedThoughts = [cleanThought];
-              } else if (cleanThought === lastThought || lastThought.includes(cleanThought)) {
-                updatedThoughts = [...prevThoughts];
-              } else if (cleanThought.startsWith(lastThought) || cleanThought.includes(lastThought)) {
-                updatedThoughts = [...prevThoughts.slice(0, -1), cleanThought];
-              } else {
-                const merged = dedupeThoughtLines([lastThought, cleanThought]).join('\n');
-                updatedThoughts = [...prevThoughts.slice(0, -1), merged];
-              }
+              const updatedThoughts = mergeThoughtLines(prev?.thoughts || [], cleanThought, {
+                sealed: Boolean(prev?.thoughtSealed),
+              });
 
               const prevSteps = prev?.workingSteps || [];
               const lastStep = prevSteps[prevSteps.length - 1];
-              const isDupStep = Boolean(
-                lastStep &&
-                lastStep.type === 'thought' &&
-                (lastStep.text === cleanThought || lastStep.text.includes(cleanThought)),
-              );
-              const nextSteps = isDupStep
-                ? prevSteps
-                : [...prevSteps, { type: 'thought', text: cleanThought, timestamp: Date.now() } as WorkingStep];
+              let nextSteps: WorkingStep[];
+              if (lastStep && lastStep.type === 'thought') {
+                const mergedStepText = mergeThoughtContent(lastStep.text, cleanThought, {
+                  sealed: Boolean(prev?.thoughtSealed),
+                });
+                if (mergedStepText === lastStep.text) {
+                  nextSteps = prevSteps;
+                } else if (!prev?.thoughtSealed) {
+                  nextSteps = [
+                    ...prevSteps.slice(0, -1),
+                    { ...lastStep, text: mergedStepText, timestamp: Date.now() },
+                  ];
+                } else {
+                  nextSteps = [...prevSteps, { type: 'thought', text: cleanThought, timestamp: Date.now() } as WorkingStep];
+                }
+              } else {
+                nextSteps = [...prevSteps, { type: 'thought', text: cleanThought, timestamp: Date.now() } as WorkingStep];
+              }
 
               return {
                 label: dynamicLabel || prev?.label || '',
-                fullThought: dedupeThoughtLines(updatedThoughts).join('\n'),
+                fullThought: updatedThoughts.join('\n'),
                 thoughts: updatedThoughts,
                 workingSteps: nextSteps,
                 isRunning: true,
                 durationS: prev?.durationS,
+                startedAt: prev?.isRunning && prev?.startedAt ? prev.startedAt : Date.now(),
+                thoughtSealed: false,
               };
             });
 
-            // Chronological interleaving into activeTurnBlocks with sentence deduplication
+            // Chronological interleaving into activeTurnBlocks with progressive-prefix replacement & deduplication
             updateTurnBlocks((prev) => {
               const last = prev[prev.length - 1];
               if (last && last.type === 'thought') {
-                const lastContent = last.content || '';
-                let mergedContent: string;
-                if (cleanThought === lastContent || lastContent.includes(cleanThought)) {
-                  mergedContent = lastContent;
-                } else if (cleanThought.startsWith(lastContent) || cleanThought.includes(lastContent)) {
-                  mergedContent = cleanThought;
-                } else {
-                  mergedContent = dedupeThoughtLines([lastContent, cleanThought]).join('\n');
-                }
+                const mergedContent = mergeThoughtContent(last.content || '', cleanThought, {
+                  sealed: wasSealed,
+                });
                 return [
                   ...prev.slice(0, -1),
                   {
@@ -709,7 +740,7 @@ export const App: React.FC<AppProps> = ({
         const cmd = event.command || event.action || 'Executing action';
         updateRunningAction(cmd);
         // Thought phase is complete when an action begins executing
-        updateActiveThinking((prev) => (prev ? { ...prev, isRunning: false } : null));
+        updateActiveThinking(pauseThinkingState);
         // Commit pending explanatory text to active turn blocks so it stays static and persistent without duplicating
         const pendingExplanatory = streamingAnswerRef.current.trim();
         if (pendingExplanatory) {
@@ -743,12 +774,12 @@ export const App: React.FC<AppProps> = ({
         // Also append tool block chronologically into active turn blocks
         updateTurnBlocks((prev) => [...prev, { type: 'tool', tool: record }]);
         updateActiveThinking((prev) => {
-          if (!prev) return null;
+          const paused = pauseThinkingState(prev);
+          if (!paused) return null;
           return {
-            ...prev,
-            isRunning: false,
+            ...paused,
             workingSteps: [
-              ...prev.workingSteps,
+              ...paused.workingSteps,
               {
                 type: 'result',
                 text: record.summary,
@@ -778,6 +809,16 @@ export const App: React.FC<AppProps> = ({
           streamingAnswerRef.current = '';
           setStreamingAnswer('');
         }
+        // Seal prior step's thought and re-activate live spinner while awaiting next LLM response
+        updateActiveThinking((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            isRunning: true,
+            startedAt: prev.isRunning && prev.startedAt ? prev.startedAt : Date.now(),
+            thoughtSealed: true,
+          };
+        });
       } else if (kind === 'stream_chunk') {
         const chunk = event.chunk || '';
         const cleanChunk = chunk
@@ -800,7 +841,7 @@ export const App: React.FC<AppProps> = ({
           }
           streamingAnswerRef.current += cleanChunk;
           setStreamingAnswer(streamingAnswerRef.current);
-          updateActiveThinking((prev) => (prev ? { ...prev, isRunning: false } : null));
+          updateActiveThinking(pauseThinkingState);
           updateRunningAction('');
         }
       } else if (kind === 'usage_update') {
@@ -827,11 +868,14 @@ export const App: React.FC<AppProps> = ({
           setCacheCreatedTokens(event.cache_creation_tokens);
         }
       } else if (kind === 'confirm_action') {
+        updateActiveThinking(pauseThinkingState);
         const actionTitle = event.action || 'action';
-        // Auto-approve if user already chose "Always allow" for this session
+        const isOutsideWorkspace = Boolean(event.args && (event.args as Record<string, unknown>)._outside_workspace);
+        // Auto-approve workspace actions if user already chose "Always allow" for this session
         if (
-          sessionAllowedActionsRef.current.has('*') ||
-          sessionAllowedActionsRef.current.has(actionTitle.toLowerCase())
+          !isOutsideWorkspace &&
+          (sessionAllowedActionsRef.current.has('*') ||
+            sessionAllowedActionsRef.current.has(actionTitle.toLowerCase()))
         ) {
           activeBridge.confirmAction(true, false);
           return;
@@ -847,6 +891,7 @@ export const App: React.FC<AppProps> = ({
           actionTitle
         );
       } else if (kind === 'ask_user_question') {
+        updateActiveThinking(pauseThinkingState);
         setPendingQuestion({
           question: event.question || '',
           options: event.options || [],
@@ -1255,11 +1300,16 @@ export const App: React.FC<AppProps> = ({
           pendingLinkConfirmRef.current = null;
           resolver?.(true);
         } else {
-          if (pendingConfirmation?.action) {
-            sessionAllowedActionsRef.current.add(pendingConfirmation.action.toLowerCase());
+          const isOutside = Boolean(
+            pendingConfirmation?.args && (pendingConfirmation.args as Record<string, unknown>)._outside_workspace
+          );
+          if (!isOutside) {
+            if (pendingConfirmation?.action) {
+              sessionAllowedActionsRef.current.add(pendingConfirmation.action.toLowerCase());
+            }
+            // Also mark session-wide auto-allow flag for the current session workspace operations
+            sessionAllowedActionsRef.current.add('*');
           }
-          // Also mark session-wide auto-allow flag for the current session
-          sessionAllowedActionsRef.current.add('*');
           bridge?.confirmAction(true, true);
         }
         // Retain active operating mode (e.g. auto, manual) — grant session access without switching to accept mode
@@ -1649,35 +1699,43 @@ export const App: React.FC<AppProps> = ({
       }
 
 
-      if (matchesCmd('/goal', ['/g'])) {
-        if (!arg) {
-          showToast('Usage: /goal <project objective or milestone>');
-          return;
-        }
+      const dispatchSlashTurn = (displayContent: string, submitContent: string, thinkingLabel: string) => {
         const userMsg: MessageRecord = {
           id: `usr_${Date.now()}`,
           role: 'user',
-          content: `/goal ${arg}`,
+          content: displayContent,
           timestamp: Date.now(),
         };
         setMessages((prev) => [...prev, userMsg]);
         turnCommittedRef.current = false;
         resetLiveTurn();
         updateActiveThinking(() => ({
-          label: 'Setting Goal',
+          label: thinkingLabel,
           fullThought: '',
           thoughts: [],
           workingSteps: [],
           isRunning: true,
+          startedAt: Date.now(),
+          thoughtSealed: false,
         }));
+        setIsPromptRunning(true);
         try {
           if (!bridge?.isConnected()) {
             throw new Error('IPC Bridge is not connected to Python backend');
           }
-          bridge?.submitPrompt(`/goal ${arg}`);
+          bridge?.submitPrompt(submitContent);
         } catch (err) {
+          setIsPromptRunning(false);
           commitLiveTurnToMessages({ isError: true, errorReason: (err as Error).message });
         }
+      };
+
+      if (matchesCmd('/goal', ['/g'])) {
+        if (!arg) {
+          showToast('Usage: /goal <project objective or milestone>');
+          return;
+        }
+        dispatchSlashTurn(`/goal ${arg}`, `/goal ${arg}`, 'Setting Goal');
         return;
       }
 
@@ -1686,30 +1744,7 @@ export const App: React.FC<AppProps> = ({
           showToast('Usage: /teamwork <task or workflow to delegate>');
           return;
         }
-        const userMsg: MessageRecord = {
-          id: `usr_${Date.now()}`,
-          role: 'user',
-          content: `/teamwork ${arg}`,
-          timestamp: Date.now(),
-        };
-        setMessages((prev) => [...prev, userMsg]);
-        turnCommittedRef.current = false;
-        resetLiveTurn();
-        updateActiveThinking(() => ({
-          label: 'Coordinating Teamwork',
-          fullThought: '',
-          thoughts: [],
-          workingSteps: [],
-          isRunning: true,
-        }));
-        try {
-          if (!bridge?.isConnected()) {
-            throw new Error('IPC Bridge is not connected to Python backend');
-          }
-          bridge?.submitPrompt(`/teamwork ${arg}`);
-        } catch (err) {
-          commitLiveTurnToMessages({ isError: true, errorReason: (err as Error).message });
-        }
+        dispatchSlashTurn(`/teamwork ${arg}`, `/teamwork ${arg}`, 'Coordinating Teamwork');
         return;
       }
 
@@ -1721,30 +1756,7 @@ export const App: React.FC<AppProps> = ({
           return;
         }
         // Execute prompt in plan mode
-        const userMsg: MessageRecord = {
-          id: `usr_${Date.now()}`,
-          role: 'user',
-          content: `/plan ${arg}`,
-          timestamp: Date.now(),
-        };
-        setMessages((prev) => [...prev, userMsg]);
-        turnCommittedRef.current = false;
-        resetLiveTurn();
-        updateActiveThinking(() => ({
-          label: 'Planning',
-          fullThought: '',
-          thoughts: [],
-          workingSteps: [],
-          isRunning: true,
-        }));
-        try {
-          if (!bridge?.isConnected()) {
-            throw new Error('IPC Bridge is not connected to Python backend');
-          }
-          bridge?.submitPrompt(`/plan ${arg}`);
-        } catch (err) {
-          commitLiveTurnToMessages({ isError: true, errorReason: (err as Error).message });
-        }
+        dispatchSlashTurn(`/plan ${arg}`, `/plan ${arg}`, 'Planning');
         return;
       }
 
@@ -1753,30 +1765,7 @@ export const App: React.FC<AppProps> = ({
           showToast('Usage: /act <task description>');
           return;
         }
-        const userMsg: MessageRecord = {
-          id: `usr_${Date.now()}`,
-          role: 'user',
-          content: arg,
-          timestamp: Date.now(),
-        };
-        setMessages((prev) => [...prev, userMsg]);
-        turnCommittedRef.current = false;
-        resetLiveTurn();
-        updateActiveThinking(() => ({
-          label: '',
-          fullThought: '',
-          thoughts: [],
-          workingSteps: [],
-          isRunning: true,
-        }));
-        try {
-          if (!bridge?.isConnected()) {
-            throw new Error('IPC Bridge is not connected to Python backend');
-          }
-          bridge?.submitPrompt(arg);
-        } catch (err) {
-          commitLiveTurnToMessages({ isError: true, errorReason: (err as Error).message });
-        }
+        dispatchSlashTurn(arg, arg, '');
         return;
       }
 
@@ -1868,6 +1857,8 @@ export const App: React.FC<AppProps> = ({
       thoughts: [],
       workingSteps: [],
       isRunning: true,
+      startedAt: Date.now(),
+      thoughtSealed: false,
     }));
 
     // Dispatch to Python backend via IPC bridge

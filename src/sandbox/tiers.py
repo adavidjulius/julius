@@ -140,3 +140,29 @@ class SandboxTierManager:
 
         return False
 
+    def has_active_grant(self, target_path: str, mode: Literal["read", "write"] = "read") -> bool:
+        """Check whether target_path currently has a valid non-expired grant without consuming once-flags."""
+        try:
+            expanded = os.path.expanduser(str(target_path).strip())
+            if not os.path.isabs(expanded):
+                target = str((Path(self.workspace) / expanded).resolve())
+            else:
+                target = str(Path(expanded).resolve())
+            real_target = os.path.realpath(target)
+        except Exception:
+            return False
+
+        now = time.monotonic()
+        for grant_key, grant in list(self._path_grants.items()):
+            if now > grant.expires_at or (grant.once and grant.used):
+                del self._path_grants[grant_key]
+                continue
+            if _is_subpath(real_target, grant.path):
+                if mode == "write" and grant.mode == "read":
+                    continue
+                target_p = Path(real_target)
+                if _is_blocked_name(target_p.name) or any(_is_blocked_name(part) for part in target_p.parts):
+                    return False
+                return True
+        return False
+

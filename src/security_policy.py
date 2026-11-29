@@ -35,7 +35,10 @@ class SecurityPolicy:
     """
 
     def __init__(self, workspace_root: str) -> None:
-        self.workspace_root = str(Path(workspace_root).resolve())
+        from src.security.path_guard import PathGuard
+
+        self._path_guard = PathGuard(workspace_root=workspace_root, role="developer", host_access_allowed=False)
+        self.workspace_root = self._path_guard.workspace_root
         julius_dir = Path(self.workspace_root) / '.julius'
         legacy_dir = Path(self.workspace_root) / '.julius'
         self.julius_dir = julius_dir if julius_dir.exists() or not legacy_dir.exists() else legacy_dir
@@ -46,7 +49,7 @@ class SecurityPolicy:
         self.creds_file = self.julius_dir / 'credentials.enc'
         self.key_file = Path.home() / '.julius' / 'secret.key'
         self._host_access_allowed: bool = False
-        self._scoped_grants: dict[str, dict[str, Any]] = {}
+        self._scoped_grants: dict[str, dict[str, Any]] = self._path_guard._scoped_grants
         # Phase 3: Enforce strict file permissions (0o600) on secret key and credentials fallback
         self._enforce_credentials_permissions()
 
@@ -70,69 +73,17 @@ class SecurityPolicy:
         once: bool = False,
     ) -> None:
         """Grant scoped, time-boxed path access outside the workspace (T1.3)."""
-        import time
-        from src.security.workspace_sandbox import BLOCKED_PATTERNS
-        resolved = os.path.realpath(os.path.expanduser(str(path).strip()))
-        resolved_p = Path(resolved)
-        if resolved_p.name in BLOCKED_PATTERNS or any(part in BLOCKED_PATTERNS for part in resolved_p.parts):
-            raise PermissionError(f"Access Denied: Hard-denied sensitive path '{path}'")
-        self._scoped_grants[resolved] = {
-            "path": resolved,
-            "mode": mode,
-            "expires_at": time.monotonic() + ttl_seconds,
-            "once": once,
-            "used": False,
-        }
+        self._path_guard.grant_path_access(path, mode=mode, ttl_seconds=ttl_seconds, once=once)
 
     def grant_host_access(self, allowed: bool = True) -> None:
         """Grant or revoke full host access across device."""
         self._host_access_allowed = bool(allowed)
+        self._path_guard.grant_host_access(self._host_access_allowed)
 
     def is_path_allowed(self, target_path: str) -> bool:
-        """
-        Verify that target_path resides safely within the workspace boundary,
-        or across active scoped grants.
-
-        Uses os.path.commonpath() boundary check (Phase 1.1) to prevent
-        path-traversal attacks where a path prefix matches but isn't a true
-        subdirectory (e.g. /workspace-evil vs /workspace).
-
-        /tmp and /private/tmp are NO LONGER unconditionally trusted (Phase 1.2).
-        Temp-file access must be granted explicitly via grant_path_access().
-        """
-        if self._host_access_allowed:
-            return True
-
-        try:
-            resolved = str(Path(os.path.abspath(target_path)).resolve())
-        except Exception:
-            return False
-
-        # Phase 1.1: Use commonpath boundary check instead of startswith()
-        # This correctly handles /workspace-evil vs /workspace confusion.
-        try:
-            if os.path.commonpath([resolved, self.workspace_root]) == self.workspace_root:
-                return True
-        except ValueError:
-            # Paths on different drives (Windows) or other edge cases
-            pass
-
-        # Phase 1.2: /tmp is NOT unconditionally trusted.
-        # Temp access must be granted via an explicit scoped grant below.
-
-        # Check active scoped path grants
-        import time
-        now = time.monotonic()
-        for grant_path, grant in list(self._scoped_grants.items()):
-            if now > grant["expires_at"] or (grant["once"] and grant["used"]):
-                del self._scoped_grants[grant_path]
-                continue
-            if resolved == grant_path or resolved.startswith(grant_path + os.sep):
-                if grant["once"]:
-                    grant["used"] = True
-                return True
-
-        return False
+        """Verify target_path resides safely within workspace boundary or active scoped grants."""
+        self._path_guard.grant_host_access(self._host_access_allowed)
+        return self._path_guard.is_path_allowed(target_path, mode="read", block_sensitive=False)
 
     # ── Finding #7: comprehensive dangerous-pattern blocklist ────────────────────
     _DANGEROUS_PATTERNS: list[tuple[str, str]] = [

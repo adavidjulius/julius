@@ -32,7 +32,7 @@ async function runParityVerification() {
   // Parity Check 2: Model Registry & Switch Chains
   console.log('\n3. Verifying All Models Wiring & Switch Parity...');
   const modelsData = await bridge.getModels();
-  const expectedModelIds = ['moonshotai/kimi-k3.1-pro', 'google/gemma-4-31b-it', 'nvidia/nemotron-3-ultra-550b-a55b'];
+  const expectedModelIds = ['moonshotai/kimi-k3.1-pro', 'google/gemma-4-31b-it', 'minimaxai/minimax-m3.1-flash', 'nvidia/nemotron-3-ultra-550b-a55b'];
   for (const expectedId of expectedModelIds) {
     const found = modelsData.models.some((m) => m.id === expectedId);
     if (!found) {
@@ -42,9 +42,11 @@ async function runParityVerification() {
   console.log(`   ✅ Active neural models verified in model picker registry.`);
 
   // Test sequential model switching
-  console.log('   Testing switch chain: google/gemma-4-31b-it -> nvidia/nemotron-3-ultra-550b-a55b -> moonshotai/kimi-k3.1-pro');
+  console.log('   Testing switch chain: google/gemma-4-31b-it -> minimaxai/minimax-m3.1-flash -> nvidia/nemotron-3-ultra-550b-a55b -> moonshotai/kimi-k3.1-pro');
   await bridge.switchModel('google/gemma-4-31b-it');
   console.log('   • Switched to google/gemma-4-31b-it');
+  await bridge.switchModel('minimaxai/minimax-m3.1-flash');
+  console.log('   • Switched to minimaxai/minimax-m3.1-flash');
   await bridge.switchModel('nvidia/nemotron-3-ultra-550b-a55b');
   console.log('   • Switched to nvidia/nemotron-3-ultra-550b-a55b');
   await bridge.switchModel('moonshotai/kimi-k3.1-pro');

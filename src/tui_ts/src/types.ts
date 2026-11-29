@@ -82,6 +82,8 @@ export interface ActiveThinkingState {
   workingSteps: WorkingStep[];
   isRunning: boolean;
   durationS?: number;
+  startedAt?: number;
+  thoughtSealed?: boolean;
 }
 
 export type TurnBlock =

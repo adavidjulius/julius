@@ -165,29 +165,28 @@ class Settings(BaseSettings):
         cli_overrides: Optional[Dict[str, Any]] = None,
     ) -> Settings:
         """
-        Load resolved configuration respecting precedence:
-        CLI > ENV > .julius/config.toml > ~/.julius/config.toml > defaults.
+        Load resolved configuration respecting canonical precedence:
+        CLI > ENV > workspace/.julius/config.toml & .env > ~/.julius/config.toml & .env > defaults.
         """
+        from src.bootstrap.runtime import resolve_workspace
+        from src.config_manager import ConfigManager
+
+        ws_root = resolve_workspace(workspace)
+        cfg_mgr = ConfigManager(workspace=ws_root, cli_overrides=cli_overrides)
         resolved_dict: Dict[str, Any] = {}
 
-        # 1. User config: ~/.julius/config.toml
-        user_cfg = Path.home() / ".julius" / "config.toml"
-        if user_cfg.exists() and tomllib:
-            try:
-                with open(user_cfg, "rb") as f:
-                    resolved_dict.update(tomllib.load(f))
-            except Exception:
-                pass
+        # 1. Unified user config (~/.julius/config.toml with legacy fallback)
+        user_data = cfg_mgr.load_user_toml()
+        if user_data:
+            resolved_dict.update(user_data)
 
-        # 2. Project config: <workspace>/.julius/config.toml
-        ws_root = Path(workspace).resolve() if workspace else Path.cwd()
+        # 2. Project config: <workspace>/.julius/config.toml (never accept project-level secrets)
         proj_cfg = ws_root / ".julius" / "config.toml"
         if proj_cfg.exists() and tomllib:
             try:
                 with open(proj_cfg, "rb") as f:
                     proj_data = tomllib.load(f)
-                    # For security: secrets must not be read from project config file
-                    if "providers" in proj_data:
+                    if "providers" in proj_data and isinstance(proj_data["providers"], dict):
                         for k in list(proj_data["providers"].keys()):
                             if "key" in k.lower() or "secret" in k.lower():
                                 del proj_data["providers"][k]
@@ -195,26 +194,37 @@ class Settings(BaseSettings):
             except Exception:
                 pass
 
-        # 3. Handle common alias environment variables for providers
-        env_updates: Dict[str, Any] = {}
+        # 3. Layered environment variables (process env > workspace/.env > ~/.julius/.env > repo/.env)
+        env = cfg_mgr.env
         prov_updates: Dict[str, Any] = {}
-        if os.getenv("OLLAMA_HOST"):
-            prov_updates["ollama_host"] = os.getenv("OLLAMA_HOST")
-        if os.getenv("OPENAI_API_KEY"):
-            prov_updates["openai_api_key"] = os.getenv("OPENAI_API_KEY")
-        if os.getenv("ANTHROPIC_API_KEY"):
-            prov_updates["anthropic_api_key"] = os.getenv("ANTHROPIC_API_KEY")
-        if os.getenv("GEMINI_API_KEY"):
-            prov_updates["gemini_api_key"] = os.getenv("GEMINI_API_KEY")
-        if os.getenv("DEEPSEEK_API_KEY"):
-            prov_updates["deepseek_api_key"] = os.getenv("DEEPSEEK_API_KEY")
-        if os.getenv("NVIDIA_API_KEY") or os.getenv("NVIDIA_NIM_API_KEY"):
-            prov_updates["nvidia_api_key"] = os.getenv("NVIDIA_API_KEY") or os.getenv("NVIDIA_NIM_API_KEY")
+        if env.get("JULIUS_DEFAULT_MODEL"):
+            prov_updates["default_provider"] = env["JULIUS_DEFAULT_MODEL"]
+        elif env.get("JULIUS_PROVIDER"):
+            prov_updates["default_provider"] = env["JULIUS_PROVIDER"]
+        if env.get("OLLAMA_HOST"):
+            prov_updates["ollama_host"] = env["OLLAMA_HOST"]
+        if env.get("OPENAI_API_KEY"):
+            prov_updates["openai_api_key"] = env["OPENAI_API_KEY"]
+        if env.get("ANTHROPIC_API_KEY"):
+            prov_updates["anthropic_api_key"] = env["ANTHROPIC_API_KEY"]
+        if env.get("GEMINI_API_KEY"):
+            prov_updates["gemini_api_key"] = env["GEMINI_API_KEY"]
+        if env.get("DEEPSEEK_API_KEY"):
+            prov_updates["deepseek_api_key"] = env["DEEPSEEK_API_KEY"]
+        if env.get("NVIDIA_API_KEY") or env.get("NVIDIA_NIM_API_KEY"):
+            prov_updates["nvidia_api_key"] = env.get("NVIDIA_API_KEY") or env.get("NVIDIA_NIM_API_KEY")
 
         if prov_updates:
-            if "providers" not in resolved_dict:
+            if "providers" not in resolved_dict or not isinstance(resolved_dict["providers"], dict):
                 resolved_dict["providers"] = {}
             resolved_dict["providers"].update(prov_updates)
+
+        # Normalize top-level flat user keys so Pydantic Settings accepts ~/.julius/config.toml cleanly
+        for flat_key in ("theme", "model", "reduce_motion", "user_name", "onboarding_completed", "max_content_width", "provider"):
+            if flat_key in resolved_dict and flat_key not in cls.model_fields:
+                if flat_key in ("model", "provider") and "default_provider" not in resolved_dict.get("providers", {}):
+                    resolved_dict.setdefault("providers", {})["default_provider"] = resolved_dict[flat_key]
+                resolved_dict.pop(flat_key, None)
 
         # 4. Apply CLI overrides
         if cli_overrides:
@@ -228,8 +238,7 @@ class Settings(BaseSettings):
                     else:
                         resolved_dict[k] = v
 
-        if workspace:
-            resolved_dict["workspace_dir"] = str(Path(workspace).resolve())
+        resolved_dict["workspace_dir"] = str(ws_root)
 
         # Instantiate settings with BaseSettings (automatically applies JULIUS_* env vars)
         return cls(**resolved_dict)
