@@ -233,11 +233,11 @@ export function validateManifest(raw: unknown): ConnectorManifest {
   }
 
   const perms = obj.permissions;
-  if (!perms || typeof perms !== 'object') {
+  if (!perms || typeof perms !== 'object' || Array.isArray(perms)) {
     throw new Error('permissions block is required');
   }
-  if (!Array.isArray(perms.network) || perms.network.some((n: string) => !VALID_NETWORK.has(n))) {
-    throw new Error('permissions.network contains invalid scope');
+  if (!Array.isArray(perms.network) || perms.network.length === 0 || perms.network.some((n: string) => !VALID_NETWORK.has(n))) {
+    throw new Error('permissions.network must be a non-empty array of none|localhost|outbound-http');
   }
   if (!VALID_FS.has(perms.filesystem)) {
     throw new Error(`Invalid permissions.filesystem: "${String(perms.filesystem)}"`);
@@ -245,8 +245,8 @@ export function validateManifest(raw: unknown): ConnectorManifest {
   if (typeof perms.subprocess !== 'boolean') {
     throw new Error('permissions.subprocess must be boolean');
   }
-  if (!Array.isArray(perms.env_vars)) {
-    throw new Error('permissions.env_vars must be array');
+  if (!Array.isArray(perms.env_vars) || perms.env_vars.some((v: unknown) => typeof v !== 'string')) {
+    throw new Error('permissions.env_vars must be an array of strings');
   }
 
   const install = obj.install;
@@ -298,10 +298,16 @@ export function validateManifest(raw: unknown): ConnectorManifest {
       if (!t || typeof t.name !== 'string' || !TOOL_NAME_RE.test(t.name)) {
         throw new Error(`Invalid tool name: "${String(t?.name)}"`);
       }
+      if (typeof t.description !== 'string' || !t.description.trim()) {
+        throw new Error(`Tool "${t.name}" requires a non-empty description`);
+      }
+      if (!t.input_schema || typeof t.input_schema !== 'object' || Array.isArray(t.input_schema)) {
+        throw new Error(`Tool "${t.name}" requires an object input_schema`);
+      }
     }
   }
 
-  if (obj.kind === 'tool' && (!caps.tools || !caps.worker)) {
+  if (obj.kind === 'tool' && (!caps.tools?.length || !caps.worker)) {
     throw new Error('tool connector requires capabilities.tools and capabilities.worker');
   }
   if (caps.tools && caps.tools.length > 0 && !caps.worker) {

@@ -76,9 +76,9 @@ node .agents/skills/connector-maker/scripts/smoke-test.ts "/tmp/julius-connector
 julius link "/tmp/julius-connector-pkg/awesome-tool" -y
 
 # 5. VERIFY — Confirm Julius sees it
-julius connectors list   # Your connector should appear
+julius links             # Your connector should appear
 
-# 6. SUBMIT — PR it to the GitHub repo (see Section 11)
+# 6. SUBMIT — PR it to the julius-connector catalog repo (see Section 11)
 ```
 
 ---
@@ -458,36 +458,38 @@ julius unlink <id>
 
 ## 11. Submitting Your Connector to GitHub
 
-### Step 1: Fork the Repository
+Community connectors live in the official **[julius-connector](https://github.com/adavidjulius/julius-connector)** catalog repository (not inside `Julius/src/`).
 
-Fork [github.com/adavidjulius/julius](https://github.com/adavidjulius/julius) on GitHub.
+### Step 1: Fork the Connector Catalog
+
+Fork [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector) on GitHub.
 
 ### Step 2: Clone Your Fork
 
 ```bash
-git clone https://github.com/<your-username>/julius.git
-cd julius
+git clone https://github.com/<your-username>/julius-connector.git
+cd julius-connector
 ```
 
 ### Step 3: Create a Feature Branch
 
 ```bash
-git checkout -b connector/<your-connector-id>
+git checkout -b add/<your-connector-id>
 ```
 
 ### Step 4: Add Your Connector Package
 
-Copy your tested connector into the community connectors directory:
+Copy your tested connector into the `connectors/` directory (starter manifests are also under `templates/`):
 
 ```bash
-mkdir -p contrib/connectors/<your-connector-id>
-cp -r /tmp/julius-connector-pkg/<your-connector-id>/* contrib/connectors/<your-connector-id>/
+mkdir -p connectors/<your-connector-id>
+cp -r /tmp/julius-connector-pkg/<your-connector-id>/* connectors/<your-connector-id>/
 ```
 
 Your connector directory should look like:
 
 ```
-contrib/connectors/<your-connector-id>/
+connectors/<your-connector-id>/
 ├── connector.json          # (required) manifest
 ├── SKILL.md                # (required for skill/bundle) usage guide
 ├── src/
@@ -495,7 +497,7 @@ contrib/connectors/<your-connector-id>/
 ├── vendor/                 # (optional) bundled scripts/files
 │   └── ...
 ├── package.json            # (optional) only if npm deps needed
-└── README.md               # (recommended) contributor-facing docs
+└── README.md               # (recommended) connector-specific docs
 ```
 
 ### Step 5: Add a README.md for Your Connector
@@ -525,51 +527,37 @@ link.<id>.<tool> {"param": "value"}
 - **License**: MIT
 ```
 
-### Step 6: Verify Everything Passes
+### Step 6: Verify Everything Passes and Rebuild the Index
 
 ```bash
-# Run smoke test from the repo root
-node .agents/skills/connector-maker/scripts/smoke-test.ts "contrib/connectors/<your-connector-id>"
+# Run smoke test from your Julius clone
+node <path-to-julius>/.agents/skills/connector-maker/scripts/smoke-test.ts "connectors/<your-connector-id>"
+
+# Rebuild index.json and run all registry CI checks
+npm run build-index
+npm run validate
+npm test
+npm run check-index
 ```
 
 ### Step 7: Commit and Push
 
 ```bash
-git add contrib/connectors/<your-connector-id>/
+git add connectors/<your-connector-id>/ index.json
 git commit -m "feat(connector): add <your-connector-id> connector
 
 - Kind: <provider|mcp|bundle|skill>
 - Description: <one sentence>
 - Smoke test: PASSED"
 
-git push origin connector/<your-connector-id>
+git push origin add/<your-connector-id>
 ```
 
 ### Step 8: Open a Pull Request
 
-1. Go to [github.com/adavidjulius/julius](https://github.com/adavidjulius/julius)
+1. Go to [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector)
 2. Click **"Compare & pull request"**
-3. Use this PR template:
-
-```markdown
-## New Connector: `<your-connector-id>`
-
-**Kind:** `<provider|mcp|bundle|skill>`
-**What it connects:** <upstream tool/repo/API name>
-**Homepage:** <upstream URL>
-
-### Capabilities
-- <List each tool or model exposed>
-
-### Testing
-- [x] `smoke-test.ts` exits 0
-- [x] Linked and tested in local Julius
-- [x] No secrets in package files
-- [x] Permissions are least-privilege
-
-### Screenshots / Demo
-<Optional: paste terminal output or screenshot showing it working>
-```
+3. Fill in the PR template (auto-populated from `.github/PULL_REQUEST_TEMPLATE.md`)
 
 ### Step 9: Address Review Feedback
 
@@ -861,11 +849,12 @@ Use this checklist before opening your PR:
 - [ ] `README.md` added for contributor context
 - [ ] No competitor branding anywhere
 - [ ] `notice` field includes any ToS/disclaimer warnings
-- [ ] PR follows the template in Step 8
+- [ ] `index.json` rebuilt (`npm run build-index` / `npm run check-index` passes)
+- [ ] PR follows the template in `.github/PULL_REQUEST_TEMPLATE.md`
 
 ---
 
 > [!TIP]
-> **Need help?** Open an issue on [github.com/adavidjulius/julius](https://github.com/adavidjulius/julius) with the label `connector-help` and include your `connector.json` + smoke test output.
+> **Need help?** Open an issue on [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector) with the label `help` and include your `connector.json` + smoke test output.
 
 **Happy building!** 🚀 Every connector you contribute makes Julius more powerful for the entire community.

@@ -32,9 +32,22 @@ function formatCapabilitiesSummary(manifest: {
   return parts.length ? ` (${parts.join(' · ')})` : '';
 }
 
-function parseFlags(args: string[]): { yes: boolean; all: boolean; version?: string; positionals: string[] } {
+const LINK_SUBCOMMANDS = new Set(['search', 'update', 'enable', 'disable', 'list', 'links']);
+
+function printCliHelp(): void {
+  console.log('Usage:');
+  console.log('  julius link <name|url|path> [-y] [--version x.y.z]');
+  console.log('  julius link search [query]');
+  console.log('  julius link update [id] [--all] [-y]');
+  console.log('  julius link <enable|disable> <id>');
+  console.log('  julius links');
+  console.log('  julius unlink <id>');
+}
+
+function parseFlags(args: string[]): { yes: boolean; all: boolean; help: boolean; version?: string; positionals: string[] } {
   let yes = false;
   let all = false;
+  let help = false;
   let version: string | undefined;
   const positionals: string[] = [];
 
@@ -44,6 +57,8 @@ function parseFlags(args: string[]): { yes: boolean; all: boolean; version?: str
       yes = true;
     } else if (a === '--all') {
       all = true;
+    } else if (a === '-h' || a === '--help') {
+      help = true;
     } else if (a === '--version' && i + 1 < args.length) {
       version = args[i + 1];
       i++;
@@ -51,13 +66,21 @@ function parseFlags(args: string[]): { yes: boolean; all: boolean; version?: str
       positionals.push(a);
     }
   }
-  return { yes, all, version, positionals };
+  return { yes, all, help, version, positionals };
 }
 
 export async function runConnectorCli(argv: string[]): Promise<number> {
-  const [subcmdRaw, ...rest] = argv;
-  const subcmd = (subcmdRaw || 'list').toLowerCase();
-  const { yes, all, version, positionals } = parseFlags(rest);
+  let [subcmdRaw, ...rest] = argv;
+  let subcmd = (subcmdRaw || 'list').toLowerCase();
+  if (subcmd === 'link' && rest.length > 0 && !rest[0].startsWith('-') && LINK_SUBCOMMANDS.has(rest[0].toLowerCase())) {
+    subcmd = rest[0].toLowerCase();
+    rest = rest.slice(1);
+  }
+  const { yes, all, help, version, positionals } = parseFlags(rest);
+  if (help || subcmd === 'help') {
+    printCliHelp();
+    return 0;
+  }
   const loader = new DotLoader();
 
   const onSigInt = () => {
@@ -184,7 +207,9 @@ export async function runConnectorCli(argv: string[]): Promise<number> {
   }
 }
 
-const isMain = process.argv[1] && process.argv[1].endsWith('cli.js') || process.argv[1]?.endsWith('cli.ts');
+const isMain = Boolean(
+  process.argv[1] && (process.argv[1].endsWith('cli.js') || process.argv[1].endsWith('cli.ts')),
+);
 if (isMain && !process.env.JULIUS_CONNECTOR_CLI_NO_AUTO) {
   runConnectorCli(process.argv.slice(2)).then((code) => process.exit(code));
 }
