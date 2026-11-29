@@ -82,7 +82,7 @@ def find_node_executable() -> Optional[str]:
 
 
 # Zero-latency fast-path for connector management CLI commands (skips heavy Python imports)
-if len(sys.argv) >= 2 and sys.argv[1] in ("link", "unlink", "links"):
+if len(sys.argv) >= 2 and sys.argv[1] in ("link", "unlink", "links", "make", "connectors", "connector"):
     import subprocess as _subproc
     _repo_root = Path(__file__).resolve().parent
     _dist_cli = _repo_root / "src" / "tui_ts" / "dist" / "connectors" / "cli.js"

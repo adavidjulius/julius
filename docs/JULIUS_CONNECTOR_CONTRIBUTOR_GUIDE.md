@@ -458,44 +458,42 @@ julius unlink <id>
 
 ## 11. Submitting Your Connector to GitHub
 
-### Step 1: Fork the Repository
+### Step 1: Fork the Connector Catalog
 
-Fork [github.com/adavidjulius/julius](https://github.com/adavidjulius/julius) on GitHub.
+Fork [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector) on GitHub (all community & official connectors are hosted there; never add connectors into `Julius/src/`).
 
 ### Step 2: Clone Your Fork
 
 ```bash
-git clone https://github.com/<your-username>/julius.git
-cd julius
+git clone https://github.com/<your-username>/julius-connector.git
+cd julius-connector
 ```
 
 ### Step 3: Create a Feature Branch
 
 ```bash
-git checkout -b connector/<your-connector-id>
+git checkout -b add/<your-connector-id>
 ```
 
 ### Step 4: Add Your Connector Package
 
-Copy your tested connector into the community connectors directory:
+Place your verified connector package under `connectors/<your-connector-id>/` (or scaffold it with `node scripts/make-connector.ts <target> --name <your-connector-id>`):
 
 ```bash
-mkdir -p contrib/connectors/<your-connector-id>
-cp -r /tmp/julius-connector-pkg/<your-connector-id>/* contrib/connectors/<your-connector-id>/
+mkdir -p connectors/<your-connector-id>
+cp -r /tmp/julius-connector-pkg/<your-connector-id>/* connectors/<your-connector-id>/
 ```
 
 Your connector directory should look like:
 
 ```
-contrib/connectors/<your-connector-id>/
+connectors/<your-connector-id>/
 ├── connector.json          # (required) manifest
 ├── SKILL.md                # (required for skill/bundle) usage guide
 ├── src/
 │   └── worker.ts           # (required for tool/bundle) TypeScript worker
-├── vendor/                 # (optional) bundled scripts/files
-│   └── ...
-├── package.json            # (optional) only if npm deps needed
-└── README.md               # (recommended) contributor-facing docs
+└── vendor/                 # (optional) bundled scripts/files
+    └── ...
 ```
 
 ### Step 5: Add a README.md for Your Connector
@@ -525,50 +523,47 @@ link.<id>.<tool> {"param": "value"}
 - **License**: MIT
 ```
 
-### Step 6: Verify Everything Passes
+### Step 6: Verify & Rebuild Index
 
 ```bash
-# Run smoke test from the repo root
-node .agents/skills/connector-maker/scripts/smoke-test.ts "contrib/connectors/<your-connector-id>"
+# Run single-command catalog verifier and rebuild SHA-256 index
+node scripts/verify.ts "connectors/<your-connector-id>"
+node scripts/build-index.ts
 ```
 
 ### Step 7: Commit and Push
 
 ```bash
-git add contrib/connectors/<your-connector-id>/
+git add connectors/<your-connector-id>/ index.json index.min.json
 git commit -m "feat(connector): add <your-connector-id> connector
 
 - Kind: <provider|mcp|bundle|skill>
 - Description: <one sentence>
 - Smoke test: PASSED"
 
-git push origin connector/<your-connector-id>
+git push origin add/<your-connector-id>
 ```
 
 ### Step 8: Open a Pull Request
 
-1. Go to [github.com/adavidjulius/julius](https://github.com/adavidjulius/julius)
+1. Go to [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector)
 2. Click **"Compare & pull request"**
-3. Use this PR template:
+3. Fill in the PR template:
 
 ```markdown
 ## New Connector: `<your-connector-id>`
 
 **Kind:** `<provider|mcp|bundle|skill>`
-**What it connects:** <upstream tool/repo/API name>
-**Homepage:** <upstream URL>
+**Homepage / Source:** <upstream URL or path>
 
 ### Capabilities
-- <List each tool or model exposed>
+- <List each tool, model, MCP server, or skill>
 
-### Testing
-- [x] `smoke-test.ts` exits 0
-- [x] Linked and tested in local Julius
-- [x] No secrets in package files
-- [x] Permissions are least-privilege
-
-### Screenshots / Demo
-<Optional: paste terminal output or screenshot showing it working>
+### Checklist
+- [x] `node scripts/verify.ts connectors/<your-connector-id>` exits 0
+- [x] `node scripts/build-index.ts` updated cleanly
+- [x] Linked and tested in local Julius (`julius link ./connectors/<your-connector-id> -y`)
+- [x] No secrets in package files, `trust_tier: "community"`, least-privilege permissions
 ```
 
 ### Step 9: Address Review Feedback

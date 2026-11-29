@@ -7,7 +7,11 @@ import { isValidPythonCandidate } from '../bridge/AgentBridge.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const WINDOWS_CMD_BINS = new Set(['npm', 'npx', 'pnpm', 'yarn', 'tsx']);
+/** Return true on Node 22.18+ where native TypeScript stripping runs .ts files directly. */
+export function hasNativeTypeScript(): boolean {
+  const [maj, min] = process.versions.node.split('.').map(Number);
+  return maj > 22 || (maj === 22 && min >= 18);
+}
 
 export function resolveTsxEsmLoader(installDir?: string): string | null {
   const candidates = [
@@ -16,10 +20,7 @@ export function resolveTsxEsmLoader(installDir?: string): string | null {
     resolve(process.cwd(), 'node_modules/tsx/dist/esm/index.mjs'),
     resolve(process.cwd(), 'src/tui_ts/node_modules/tsx/dist/esm/index.mjs'),
   ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
+  return candidates.find((c) => existsSync(c)) ?? null;
 }
 
 export function resolveTsxCli(installDir?: string): string | null {
@@ -29,10 +30,24 @@ export function resolveTsxCli(installDir?: string): string | null {
     resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs'),
     resolve(process.cwd(), 'src/tui_ts/node_modules/tsx/dist/cli.mjs'),
   ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
-  }
-  return null;
+  return candidates.find((c) => existsSync(c)) ?? null;
+}
+
+function resolveNodeToolEntrypoint(rawBin: string, installDir?: string): string | null {
+  const nodeRoot = dirname(process.execPath);
+  const candidatesByBin: Record<string, string[]> = {
+    npm: [
+      join(nodeRoot, 'node_modules/npm/bin/npm-cli.js'),
+      join(nodeRoot, '../lib/node_modules/npm/bin/npm-cli.js'),
+    ],
+    npx: [
+      join(nodeRoot, 'node_modules/npm/bin/npx-cli.js'),
+      join(nodeRoot, '../lib/node_modules/npm/bin/npx-cli.js'),
+    ],
+    tsx: [],
+  };
+  if (rawBin === 'tsx') return resolveTsxCli(installDir);
+  return (candidatesByBin[rawBin] ?? []).find((c) => existsSync(c)) ?? null;
 }
 
 export function resolvePythonBin(rawBin: string, installDir?: string): string {
@@ -47,10 +62,7 @@ export function resolvePythonBin(rawBin: string, installDir?: string): string {
     resolve(__dirname, '../../../..', venvRel),
     resolve(process.cwd(), venvRel),
   ];
-  for (const c of candidates) {
-    if (isValidPythonCandidate(c)) return c;
-  }
-  return rawBin;
+  return candidates.find((c) => isValidPythonCandidate(c)) ?? rawBin;
 }
 
 export function loadConnectorEnv(): Record<string, string> {
@@ -95,47 +107,30 @@ export function loadConnectorEnv(): Record<string, string> {
   return out;
 }
 
+/** Resolve commands safely across OSes without hitting Windows .cmd EINVAL under shell: false. */
 export function buildWorkerCommand(
   rawCmd: string[],
   installDir: string,
 ): { bin: string; args: string[]; useShell: boolean } {
   const [rawBin, ...rest] = rawCmd;
-  if (rawBin === 'tsx') {
-    const cli = resolveTsxCli(installDir);
+  if (rawBin === 'npm' || rawBin === 'npx' || rawBin === 'tsx') {
+    const cli = resolveNodeToolEntrypoint(rawBin, installDir);
     if (cli) {
-      return {
-        bin: process.execPath,
-        args: [cli, ...rest],
-        useShell: false,
-      };
+      return { bin: process.execPath, args: [cli, ...rest], useShell: false };
     }
   }
   if (rawBin === 'python' || rawBin === 'python3') {
-    return {
-      bin: resolvePythonBin(rawBin, installDir),
-      args: rest,
-      useShell: false,
-    };
+    return { bin: resolvePythonBin(rawBin, installDir), args: rest, useShell: false };
   }
-  const bin = process.platform === 'win32' && WINDOWS_CMD_BINS.has(rawBin) ? `${rawBin}.cmd` : rawBin;
-  if (
-    (rawBin === 'node' || rawBin === process.execPath) &&
-    rest.some((a) => a.endsWith('.ts') || a.endsWith('.mts')) &&
-    !rest.some((a) => a.includes('tsx'))
-  ) {
-    const loader = resolveTsxEsmLoader(installDir);
-    if (loader) {
-      return {
-        bin: rawBin === 'node' ? process.execPath : bin,
-        args: ['--import', loader, ...rest],
-        useShell: false,
-      };
+  if (rawBin === 'node' || rawBin === process.execPath) {
+    const needsTs = rest.some((a) => a.endsWith('.ts') || a.endsWith('.mts'));
+    if (needsTs && !hasNativeTypeScript() && !rest.some((a) => a.includes('tsx'))) {
+      const loader = resolveTsxEsmLoader(installDir);
+      if (loader) {
+        return { bin: process.execPath, args: ['--import', loader, ...rest], useShell: false };
+      }
     }
+    return { bin: process.execPath, args: rest, useShell: false };
   }
-  const resolvedBin = rawBin === 'node' ? process.execPath : bin;
-  return {
-    bin: resolvedBin,
-    args: rest,
-    useShell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(resolvedBin),
-  };
+  return { bin: rawBin, args: rest, useShell: false };
 }

@@ -64,8 +64,6 @@ def _auto_register() -> None:
     register_provider('nvidia-550b', NvidiaProvider)
     register_provider('chatgpt', ChatGPTProvider)
     register_provider('deepseek', DeepSeekProvider)
-    # Register ChatGPT provider
-    register_provider('chatgpt', ChatGPTProvider)
     # Register Grok provider
     register_provider('grok', GrokProvider)
     # Register Perplexity provider

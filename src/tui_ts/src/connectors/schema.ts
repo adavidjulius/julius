@@ -85,10 +85,15 @@ export interface ConnectorManifest {
   tags?: string[];
   homepage?: string;
   trust_tier: TrustTier;
-  notice?: string;
+  notice?: string | null;
   permissions: ConnectorPermissions;
   install: ConnectorInstallSpec;
   capabilities: ConnectorCapabilities;
+}
+
+export interface CatalogFileEntry {
+  sha256: string;
+  bytes?: number;
 }
 
 export interface CatalogEntry {
@@ -99,15 +104,26 @@ export interface CatalogEntry {
   description: string;
   aliases?: string[];
   tags?: string[];
+  homepage?: string;
   trust_tier: TrustTier;
-  notice?: string;
+  notice?: string | null;
+  runtime?: string;
+  tools?: string[];
+  models?: string[];
+  total_bytes?: number;
+  estimated_schema_tokens?: number;
+  path?: string;
   manifest_path: string;
   files: Record<string, string>;
 }
 
 export interface CatalogIndex {
   schema_version: string;
+  repo?: string;
   repository?: string;
+  commit?: string;
+  generated_at?: string;
+  count?: number;
   connectors: CatalogEntry[];
 }
 
@@ -145,6 +161,10 @@ const VALID_PROTOCOLS = new Set<ProviderProtocol>(['openai-compat', 'anthropic-m
 const VALID_NETWORK = new Set(['none', 'localhost', 'outbound-http']);
 const VALID_FS = new Set(['none', 'workspace-only', 'read-only', 'host']);
 
+export function normalizeConnectorKey(value: string): string {
+  return value.trim().toLowerCase().replace(/_/g, '-');
+}
+
 export function isSafeRelativePath(relPath: string): boolean {
   if (!relPath || typeof relPath !== 'string') return false;
   if (relPath.startsWith('/') || relPath.startsWith('\\') || /^[A-Za-z]:/.test(relPath)) return false;
@@ -178,7 +198,7 @@ export function resolveProviderEndpointUrl(rawEp: unknown): string {
 
 export function isLoopbackUrl(rawUrl: string | ConnectorProviderEndpointSpec): boolean {
   try {
-    const urlStr = resolveProviderEndpointUrl(rawUrl);
+    const urlStr = resolveProviderEndpointUrl(rawEpOrStr(rawUrl));
     if (!urlStr) return false;
     const parsed = new URL(urlStr);
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
@@ -193,6 +213,10 @@ export function isLoopbackUrl(rawUrl: string | ConnectorProviderEndpointSpec): b
   } catch {
     return false;
   }
+}
+
+function rawEpOrStr(v: string | ConnectorProviderEndpointSpec): unknown {
+  return v;
 }
 
 export function validateManifest(raw: unknown): ConnectorManifest {
@@ -233,10 +257,10 @@ export function validateManifest(raw: unknown): ConnectorManifest {
   }
 
   const perms = obj.permissions;
-  if (!perms || typeof perms !== 'object') {
+  if (!perms || typeof perms !== 'object' || Array.isArray(perms)) {
     throw new Error('permissions block is required');
   }
-  if (!Array.isArray(perms.network) || perms.network.some((n: string) => !VALID_NETWORK.has(n))) {
+  if (!Array.isArray(perms.network) || perms.network.length === 0 || perms.network.some((n: string) => !VALID_NETWORK.has(n))) {
     throw new Error('permissions.network contains invalid scope');
   }
   if (!VALID_FS.has(perms.filesystem)) {
@@ -245,8 +269,8 @@ export function validateManifest(raw: unknown): ConnectorManifest {
   if (typeof perms.subprocess !== 'boolean') {
     throw new Error('permissions.subprocess must be boolean');
   }
-  if (!Array.isArray(perms.env_vars)) {
-    throw new Error('permissions.env_vars must be array');
+  if (!Array.isArray(perms.env_vars) || perms.env_vars.some((v: unknown) => typeof v !== 'string')) {
+    throw new Error('permissions.env_vars must be array of strings');
   }
 
   const install = obj.install;
@@ -260,7 +284,7 @@ export function validateManifest(raw: unknown): ConnectorManifest {
     throw new Error('install.files must include "connector.json"');
   }
   for (const rel of install.files) {
-    if (!isSafeRelativePath(rel)) {
+    if (!isSafeRelativePath(rel) || String(rel).includes('node_modules')) {
       throw new Error(`Unsafe file path in install.files: "${String(rel)}"`);
     }
   }

@@ -1,4 +1,7 @@
+import { existsSync, rmSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { loadCatalog } from './catalog.js';
+import { generateConnectorFromTarget, verifyConnectorPackage } from './factory.js';
 import {
   linkConnector,
   listInstalledConnectors,
@@ -32,32 +35,52 @@ function formatCapabilitiesSummary(manifest: {
   return parts.length ? ` (${parts.join(' · ')})` : '';
 }
 
-function parseFlags(args: string[]): { yes: boolean; all: boolean; version?: string; positionals: string[] } {
+function parseFlags(args: string[]): {
+  yes: boolean;
+  all: boolean;
+  noLink: boolean;
+  version?: string;
+  name?: string;
+  out?: string;
+  positionals: string[];
+} {
   let yes = false;
   let all = false;
+  let noLink = false;
   let version: string | undefined;
+  let name: string | undefined;
+  let out: string | undefined;
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '-y' || a === '--yes') {
-      yes = true;
-    } else if (a === '--all') {
-      all = true;
-    } else if (a === '--version' && i + 1 < args.length) {
-      version = args[i + 1];
-      i++;
-    } else {
-      positionals.push(a);
-    }
+    if (a === '-y' || a === '--yes') yes = true;
+    else if (a === '--all') all = true;
+    else if (a === '--no-link') noLink = true;
+    else if (a === '--version' && i + 1 < args.length) version = args[++i];
+    else if (a === '--name' && i + 1 < args.length) name = args[++i];
+    else if (a === '--out' && i + 1 < args.length) out = args[++i];
+    else positionals.push(a);
   }
-  return { yes, all, version, positionals };
+  return { yes, all, noLink, version, name, out, positionals };
 }
 
+const NESTED_SUBCMDS = new Set(['search', 'list', 'update', 'enable', 'disable', 'unlink', 'verify', 'make']);
+
 export async function runConnectorCli(argv: string[]): Promise<number> {
-  const [subcmdRaw, ...rest] = argv;
-  const subcmd = (subcmdRaw || 'list').toLowerCase();
-  const { yes, all, version, positionals } = parseFlags(rest);
+  const [raw0, ...rawRest] = argv;
+  let subcmd = (raw0 || 'list').toLowerCase();
+  let rest = rawRest;
+
+  if (subcmd === 'connectors' || subcmd === 'connector') {
+    subcmd = (rawRest[0] || 'list').toLowerCase();
+    rest = rawRest.slice(1);
+  } else if (subcmd === 'link' && rawRest[0] && !rawRest[0].startsWith('-') && NESTED_SUBCMDS.has(rawRest[0].toLowerCase()) && !existsSync(rawRest[0])) {
+    subcmd = rawRest[0].toLowerCase();
+    rest = rawRest.slice(1);
+  }
+
+  const { yes, all, noLink, version, name, out, positionals } = parseFlags(rest);
   const loader = new DotLoader();
 
   const onSigInt = () => {
@@ -99,6 +122,49 @@ export async function runConnectorCli(argv: string[]): Promise<number> {
       loader.stop(false);
       console.log(`  Done. Linked ${record.id}${formatCapabilitiesSummary(record.manifest)}.`);
       return 0;
+    }
+
+    if (subcmd === 'make') {
+      const target = positionals[0];
+      if (!target) {
+        console.error('Usage: julius make <github-url|http-url|path|cli-bin> [--name <id>] [--out <dir>] [--no-link] [-y]');
+        return 1;
+      }
+      loader.start(`Building connector for ${target}`);
+      const built = await generateConnectorFromTarget(target, { name, outDir: out });
+      loader.stop(true);
+      console.log(`  Generated ${built.manifest.id} (${built.manifest.kind} · ${built.smokeStatus}) at ${built.pkgDir}`);
+      if (noLink || out) {
+        return 0;
+      }
+      try {
+        const { record } = await linkConnector(built.pkgDir, {
+          yes,
+          onConfirm: async (manifest, info) => {
+            if (info) console.log(`  ${info}`);
+            for (const line of formatTrustSummary(manifest)) console.log(line);
+            if (yes) return true;
+            return await promptInstallConfirmation(`Install ${manifest.id}?`);
+          },
+        });
+        console.log(`  Done. Linked ${record.id}${formatCapabilitiesSummary(record.manifest)}.`);
+      } finally {
+        if (!out && existsSync(built.pkgDir)) {
+          rmSync(built.pkgDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        }
+      }
+      return 0;
+    }
+
+    if (subcmd === 'verify') {
+      const targetDir = positionals[0];
+      if (!targetDir) {
+        console.error('Usage: julius link verify <connector-dir>');
+        return 1;
+      }
+      const res = await verifyConnectorPackage(resolve(targetDir));
+      console.log(JSON.stringify(res, null, 2));
+      return res.passed ? 0 : 1;
     }
 
     if (subcmd === 'unlink') {
@@ -184,7 +250,7 @@ export async function runConnectorCli(argv: string[]): Promise<number> {
   }
 }
 
-const isMain = process.argv[1] && process.argv[1].endsWith('cli.js') || process.argv[1]?.endsWith('cli.ts');
+const isMain = Boolean(process.argv[1] && (process.argv[1].endsWith('cli.js') || process.argv[1].endsWith('cli.ts')));
 if (isMain && !process.env.JULIUS_CONNECTOR_CLI_NO_AUTO) {
   runConnectorCli(process.argv.slice(2)).then((code) => process.exit(code));
 }
