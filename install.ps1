@@ -12,6 +12,9 @@
 .PARAMETER NoVerify
     Skip post-install environment verification.
 
+.PARAMETER NoBrowser
+    Skip browser checks during automated / CI installs.
+
 .PARAMETER SkipWizard
     Skip interactive AI provider setup wizard.
 
@@ -31,6 +34,7 @@
 [CmdletBinding()]
 param(
     [switch]$NoVerify,
+    [switch]$NoBrowser,
     [switch]$SkipWizard,
     [string]$PythonPath = "",
     [string]$InstallDir = ""
@@ -50,6 +54,7 @@ if (-not $env:JULIUS_BYPASSED) {
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$scriptPath`""
         )
         if ($NoVerify)   { $forwardArgs.Add('-NoVerify') }
+        if ($NoBrowser)  { $forwardArgs.Add('-NoBrowser') }
         if ($SkipWizard) { $forwardArgs.Add('-SkipWizard') }
         if ($PythonPath) { $forwardArgs.Add('-PythonPath'); $forwardArgs.Add("`"$PythonPath`"") }
         if ($InstallDir) { $forwardArgs.Add('-InstallDir'); $forwardArgs.Add("`"$InstallDir`"") }

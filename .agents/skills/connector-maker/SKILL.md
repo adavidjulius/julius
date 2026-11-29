@@ -78,7 +78,7 @@ Write all package files into an isolated staging directory `/tmp/julius-connecto
 - `src/worker.ts` (and `package.json` only if third-party npm packages are needed) — for `tool` / `bundle`. If using only Node built-ins (`node:*`), omit `package.json` and `bootstrap_cmd` so linking is instant.
 - `vendor/<file>` — when wrapping a standalone local script file (e.g., `./scrape_prices.py`), copy it into `vendor/` inside the package and list `vendor/<file>` in `install.files` so the installed connector is self-contained and SHA-256 locked (only reference a workspace path directly if the user explicitly asks for live-edited linkage).
 
-Double-check that **every** deliverable file inside `/tmp/julius-connector-pkg/<id>/` is explicitly listed in `install.files` (and never list `node_modules/`).
+Double-check that **every** deliverable file inside `/tmp/julius-connector-pkg/<id>/` is explicitly listed in `install.files` (and never list `node_modules/`). Keep packages lean within Schema v1.0 budgets (`<= 250 KB` total install size, `<= 2,000` tokens for `capabilities.tools`, `<= 12 KB` for `SKILL.md` starting with `---` YAML frontmatter). You can also inspect the machine-readable spec in `adavidjulius/julius-connector/llms.txt` or generate a baseline with `julius make <target>`!
 
 ### Stage 4: Mandatory Self-Verification Gate (`smoke-test.ts`)
 
@@ -138,4 +138,4 @@ In your final reply to the user, clearly summarize:
 1. **Connector ID & Kind** (e.g., `local-proxy · provider` or `price-scraper · bundle`).
 2. **Exposed Capabilities & How to Use Them** (e.g., `/model` -> `link:<id>/<model>`, or tool calls `link.<id>.<tool>` / `mcp.<id>.<tool>`).
 3. **One-Time User Setup (if any)** — e.g., installing an upstream CLI binary, starting a local daemon, or exporting an env var listed in `permissions.env_vars` / `api_key_env`.
-4. **Optional Publish Offer** — mention that if the user wants to share it in their `julius-connector` catalog repository, the verified package can be copied into `<julius-connector>/connectors/<id>/` and indexed via its `build-index.ts` script.
+4. **Optional Publish Offer** — mention that if the user wants to share it in their `adavidjulius/julius-connector` catalog repository, the verified package can be placed in `<julius-connector>/connectors/<id>/`, verified with `node scripts/verify.ts connectors/<id>`, and indexed via `node scripts/build-index.ts`.

@@ -2,10 +2,10 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import type { CatalogEntry, CatalogIndex } from './schema.js';
+import { type CatalogEntry, type CatalogIndex, normalizeConnectorKey } from './schema.js';
 
 export const DEFAULT_CONNECTOR_REGISTRY =
-  'https://raw.githubusercontent.com/adavidjulius/julius-connector/main/index.json';
+  'https://raw.githubusercontent.com/adavidjulius/julius-connector/main/index.min.json';
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
 
@@ -16,8 +16,11 @@ export function getConnectorsRoot(): string {
 }
 
 export function getRegistryUrl(): string {
-  const envUrl = process.env.JULIUS_CONNECTOR_REGISTRY?.trim();
-  return envUrl || DEFAULT_CONNECTOR_REGISTRY;
+  return (
+    process.env.JULIUS_CONNECTOR_INDEX_URL?.trim() ||
+    process.env.JULIUS_CONNECTOR_REGISTRY?.trim() ||
+    DEFAULT_CONNECTOR_REGISTRY
+  );
 }
 
 export function levenshteinDistance(a: string, b: string): number {
@@ -35,14 +38,17 @@ export function levenshteinDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
-export async function fetchTextWithTimeout(urlOrPath: string, timeoutMs = 15000, headers?: Record<string, string>): Promise<{
+export async function fetchTextWithTimeout(
+  urlOrPath: string,
+  timeoutMs = 15000,
+  headers?: Record<string, string>,
+): Promise<{
   status: number;
   text: string;
   etag?: string;
 }> {
   if (urlOrPath.startsWith('file://')) {
-    const filePath = fileURLToPath(urlOrPath);
-    return { status: 200, text: readFileSync(filePath, 'utf8') };
+    return { status: 200, text: readFileSync(fileURLToPath(urlOrPath), 'utf8') };
   }
   if (!/^https?:\/\//i.test(urlOrPath)) {
     return { status: 200, text: readFileSync(resolve(urlOrPath), 'utf8') };
@@ -69,57 +75,121 @@ export async function fetchTextWithTimeout(urlOrPath: string, timeoutMs = 15000,
   }
 }
 
+/** Normalize both legacy index.json and enriched index.min.json payloads into CatalogIndex. */
+export function normalizeCatalogIndex(raw: unknown): CatalogIndex {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+  const list = Array.isArray(obj.connectors) ? obj.connectors : [];
+  const connectors: CatalogEntry[] = list.map((item: Record<string, any>) => {
+    const relPath = typeof item.path === 'string' ? item.path.replace(/^\/+|\/+$/g, '') : '';
+    const manifestPath =
+      typeof item.manifest_path === 'string' && item.manifest_path
+        ? item.manifest_path
+        : relPath
+          ? `${relPath}/connector.json`
+          : `connectors/${String(item.id)}/connector.json`;
+
+    const files: Record<string, string> = {};
+    if (item.files && typeof item.files === 'object') {
+      for (const [k, v] of Object.entries(item.files as Record<string, unknown>)) {
+        if (typeof v === 'string') files[k] = v;
+        else if (v && typeof v === 'object' && typeof (v as { sha256?: unknown }).sha256 === 'string') {
+          files[k] = (v as { sha256: string }).sha256;
+        }
+      }
+    }
+
+    return {
+      id: String(item.id || ''),
+      display_name: String(item.display_name || item.id || ''),
+      version: String(item.version || '1.0.0'),
+      kind: item.kind,
+      description: String(item.description || ''),
+      aliases: Array.isArray(item.aliases) ? item.aliases.map(String) : undefined,
+      tags: Array.isArray(item.tags) ? item.tags.map(String) : undefined,
+      homepage: typeof item.homepage === 'string' ? item.homepage : undefined,
+      trust_tier: item.trust_tier || 'community',
+      notice: typeof item.notice === 'string' ? item.notice : undefined,
+      runtime: typeof item.runtime === 'string' ? item.runtime : undefined,
+      tools: Array.isArray(item.tools) ? item.tools.map(String) : undefined,
+      models: Array.isArray(item.models) ? item.models.map(String) : undefined,
+      total_bytes: typeof item.total_bytes === 'number' ? item.total_bytes : undefined,
+      estimated_schema_tokens:
+        typeof item.estimated_schema_tokens === 'number' ? item.estimated_schema_tokens : undefined,
+      path: relPath || undefined,
+      manifest_path: manifestPath,
+      files,
+    };
+  });
+
+  return {
+    schema_version: String(obj.schema_version || '1.0'),
+    repo: typeof obj.repo === 'string' ? obj.repo : undefined,
+    repository: typeof obj.repository === 'string' ? obj.repository : undefined,
+    commit: typeof obj.commit === 'string' ? obj.commit : undefined,
+    generated_at: typeof obj.generated_at === 'string' ? obj.generated_at : undefined,
+    count: typeof obj.count === 'number' ? obj.count : connectors.length,
+    connectors,
+  };
+}
+
+/** Rewrite raw.githubusercontent.com/<owner>/<repo>/<ref> to pin exact commit SHA when valid. */
+export function resolveCommitPinnedBaseUrl(baseUrl: string, commit?: string): string {
+  if (!commit || !/^[0-9a-f]{40}$/i.test(commit)) return baseUrl;
+  const m = /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/[^/]+$/i.exec(baseUrl.replace(/\/+$/, ''));
+  return m ? `${m[1]}/${commit}` : baseUrl;
+}
+
 export interface LoadedCatalog {
   index: CatalogIndex;
   baseUrl: string;
 }
 
+interface CatalogCacheFile {
+  registry: string;
+  fetchedAt: number;
+  etag?: string;
+  rawIndex: unknown;
+}
+
 export async function loadCatalog(forceRefresh = false): Promise<LoadedCatalog> {
   const regUrl = getRegistryUrl();
-  const baseUrl = regUrl.endsWith('/index.json')
-    ? regUrl.slice(0, -'/index.json'.length)
-    : regUrl.replace(/\/+$/, '');
+  const baseUrl = regUrl
+    .replace(/\/index(?:\.min)?\.json$/i, '')
+    .replace(/\/+$/, '');
 
-  const cacheDir = join(getConnectorsRoot(), 'cache');
-  const cachePath = join(cacheDir, 'index.json');
-  const metaPath = join(cacheDir, 'index.meta.json');
-
-  // Local file or local directory registry skips stale remote cache
   if (!/^https?:\/\//i.test(regUrl) && !regUrl.startsWith('file://')) {
-    const localIndex = existsSync(regUrl) && statSync(regUrl).isDirectory()
-      ? join(regUrl, 'index.json')
-      : regUrl;
-    const raw = readFileSync(localIndex, 'utf8');
+    let localIndex = regUrl;
+    if (existsSync(regUrl) && statSync(regUrl).isDirectory()) {
+      const minCand = join(regUrl, 'index.min.json');
+      localIndex = existsSync(minCand) ? minCand : join(regUrl, 'index.json');
+    }
     return {
-      index: JSON.parse(raw) as CatalogIndex,
+      index: normalizeCatalogIndex(JSON.parse(readFileSync(localIndex, 'utf8'))),
       baseUrl: dirname(resolve(localIndex)),
     };
   }
   if (regUrl.startsWith('file://')) {
     const filePath = fileURLToPath(regUrl);
     return {
-      index: JSON.parse(readFileSync(filePath, 'utf8')) as CatalogIndex,
+      index: normalizeCatalogIndex(JSON.parse(readFileSync(filePath, 'utf8'))),
       baseUrl: dirname(filePath),
     };
   }
 
-  let cachedEtag: string | undefined;
-  if (!forceRefresh && existsSync(cachePath) && existsSync(metaPath)) {
+  const root = getConnectorsRoot();
+  const cacheFile = join(root, 'catalog-cache.json');
+  let cached: CatalogCacheFile | undefined;
+  if (existsSync(cacheFile)) {
     try {
-      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
-        registry?: string;
-        fetchedAt?: number;
-        etag?: string;
-      };
-      if (meta.registry === regUrl && typeof meta.fetchedAt === 'number' && Date.now() - meta.fetchedAt < CACHE_TTL_MS) {
-        return {
-          index: JSON.parse(readFileSync(cachePath, 'utf8')) as CatalogIndex,
-          baseUrl,
-        };
+      const parsed = JSON.parse(readFileSync(cacheFile, 'utf8')) as CatalogCacheFile;
+      if (parsed && parsed.registry === regUrl && parsed.rawIndex) {
+        cached = parsed;
+        if (!forceRefresh && typeof parsed.fetchedAt === 'number' && Date.now() - parsed.fetchedAt < CACHE_TTL_MS) {
+          return { index: normalizeCatalogIndex(parsed.rawIndex), baseUrl };
+        }
       }
-      if (meta.registry === regUrl) cachedEtag = meta.etag;
     } catch {
-      // Ignore corrupt cache metadata
+      // Ignore corrupt cache file
     }
   }
 
@@ -127,38 +197,35 @@ export async function loadCatalog(forceRefresh = false): Promise<LoadedCatalog> 
     const res = await fetchTextWithTimeout(
       regUrl,
       15000,
-      cachedEtag ? { 'If-None-Match': cachedEtag } : undefined,
+      !forceRefresh && cached?.etag ? { 'If-None-Match': cached.etag } : undefined,
     );
-    if (res.status === 304 && existsSync(cachePath)) {
-      mkdirSync(cacheDir, { recursive: true });
-      writeFileSync(
-        metaPath,
-        JSON.stringify({ registry: regUrl, fetchedAt: Date.now(), etag: cachedEtag }),
-        'utf8',
-      );
-      return {
-        index: JSON.parse(readFileSync(cachePath, 'utf8')) as CatalogIndex,
-        baseUrl,
+    if (res.status === 304 && cached) {
+      const refreshed: CatalogCacheFile = {
+        registry: regUrl,
+        fetchedAt: Date.now(),
+        etag: cached.etag,
+        rawIndex: cached.rawIndex,
       };
+      mkdirSync(root, { recursive: true });
+      writeFileSync(cacheFile, JSON.stringify(refreshed), 'utf8');
+      return { index: normalizeCatalogIndex(cached.rawIndex), baseUrl };
     }
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`HTTP ${res.status} fetching ${regUrl}`);
     }
-    const parsed = JSON.parse(res.text) as CatalogIndex;
-    mkdirSync(cacheDir, { recursive: true });
-    writeFileSync(cachePath, res.text, 'utf8');
-    writeFileSync(
-      metaPath,
-      JSON.stringify({ registry: regUrl, fetchedAt: Date.now(), etag: res.etag }),
-      'utf8',
-    );
-    return { index: parsed, baseUrl };
+    const rawJson = JSON.parse(res.text);
+    const entry: CatalogCacheFile = {
+      registry: regUrl,
+      fetchedAt: Date.now(),
+      etag: res.etag,
+      rawIndex: rawJson,
+    };
+    mkdirSync(root, { recursive: true });
+    writeFileSync(cacheFile, JSON.stringify(entry), 'utf8');
+    return { index: normalizeCatalogIndex(rawJson), baseUrl };
   } catch (err) {
-    if (existsSync(cachePath)) {
-      return {
-        index: JSON.parse(readFileSync(cachePath, 'utf8')) as CatalogIndex,
-        baseUrl,
-      };
+    if (cached) {
+      return { index: normalizeCatalogIndex(cached.rawIndex), baseUrl };
     }
     throw err;
   }
@@ -172,14 +239,16 @@ export interface CatalogMatchResult {
 
 export function resolveCatalogEntry(index: CatalogIndex, query: string): CatalogMatchResult {
   const needle = query.trim().toLowerCase();
+  const normNeedle = normalizeConnectorKey(needle);
+
   for (const entry of index.connectors) {
-    if (entry.id.toLowerCase() === needle) {
+    if (entry.id.toLowerCase() === needle || normalizeConnectorKey(entry.id) === normNeedle) {
       return { matchType: 'exact', matchedToken: entry.id, entry };
     }
   }
   for (const entry of index.connectors) {
     for (const alias of entry.aliases || []) {
-      if (alias.toLowerCase() === needle) {
+      if (alias.toLowerCase() === needle || normalizeConnectorKey(alias) === normNeedle) {
         return { matchType: 'alias', matchedToken: alias, entry };
       }
     }
@@ -191,7 +260,7 @@ export function resolveCatalogEntry(index: CatalogIndex, query: string): Catalog
   for (const entry of index.connectors) {
     const candidates = [entry.id, ...(entry.aliases || [])];
     for (const cand of candidates) {
-      const d = levenshteinDistance(needle, cand.toLowerCase());
+      const d = levenshteinDistance(normNeedle, normalizeConnectorKey(cand));
       if (d <= 2 && d < bestDist) {
         bestDist = d;
         bestEntry = entry;

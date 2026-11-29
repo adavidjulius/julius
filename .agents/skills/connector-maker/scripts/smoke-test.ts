@@ -46,13 +46,26 @@ function isSafeRelativePath(relPath: unknown): relPath is string {
   return !parts.some((p) => p === ".." || p === "");
 }
 
-const WINDOWS_CMD_BINS = new Set(["npm", "npx", "pnpm", "yarn", "tsx"]);
+function hasNativeTypeScript(): boolean {
+  const [maj, min] = process.versions.node.split(".").map(Number);
+  return maj > 22 || (maj === 22 && min >= 18);
+}
 
-function resolveWindowsCmd(bin: string): string {
-  if (process.platform === "win32" && WINDOWS_CMD_BINS.has(bin)) {
-    return `${bin}.cmd`;
-  }
-  return bin;
+function resolveNodeToolEntrypoint(bin: string, pkgDir: string): string | null {
+  const nodeRoot = path.dirname(process.execPath);
+  const map: Record<string, string[]> = {
+    npm: [
+      path.join(nodeRoot, "node_modules/npm/bin/npm-cli.js"),
+      path.join(nodeRoot, "../lib/node_modules/npm/bin/npm-cli.js"),
+    ],
+    npx: [
+      path.join(nodeRoot, "node_modules/npm/bin/npx-cli.js"),
+      path.join(nodeRoot, "../lib/node_modules/npm/bin/npx-cli.js"),
+    ],
+    tsx: [],
+  };
+  if (bin === "tsx") return resolveTsxCli(pkgDir);
+  return (map[bin] ?? []).find((c) => fs.existsSync(c)) ?? null;
 }
 
 function isLoopbackHost(rawHost: string): boolean {
@@ -241,13 +254,15 @@ function resolvePythonBin(rawBin: string, pkgDir: string): string {
   return rawBin;
 }
 
+const WINDOWS_CMD_BINS = new Set(["npm", "npx", "pnpm", "yarn", "tsx"]);
+
 function buildWorkerCommand(
   rawCmd: string[],
   pkgDir: string,
 ): { bin: string; args: string[]; useShell: boolean } {
   const [rawBin, ...rest] = rawCmd;
-  if (rawBin === "tsx") {
-    const cli = resolveTsxCli(pkgDir);
+  if (rawBin === "npm" || rawBin === "npx" || rawBin === "tsx") {
+    const cli = resolveNodeToolEntrypoint(rawBin, pkgDir);
     if (cli) {
       return {
         bin: process.execPath,
@@ -263,26 +278,29 @@ function buildWorkerCommand(
       useShell: false,
     };
   }
-  const bin = resolveWindowsCmd(rawBin);
-  if (
-    (rawBin === "node" || rawBin === process.execPath) &&
-    rest.some((a) => a.endsWith(".ts") || a.endsWith(".mts")) &&
-    !rest.some((a) => a.includes("tsx"))
-  ) {
-    const loader = resolveTsxEsmLoader(pkgDir);
-    if (loader) {
-      return {
-        bin: rawBin === "node" ? process.execPath : bin,
-        args: ["--import", loader, ...rest],
-        useShell: false,
-      };
+  if (rawBin === "node" || rawBin === process.execPath) {
+    const needsTs = rest.some((a) => a.endsWith(".ts") || a.endsWith(".mts"));
+    if (needsTs && !hasNativeTypeScript() && !rest.some((a) => a.includes("tsx"))) {
+      const loader = resolveTsxEsmLoader(pkgDir);
+      if (loader) {
+        return {
+          bin: process.execPath,
+          args: ["--import", loader, ...rest],
+          useShell: false,
+        };
+      }
     }
+    return {
+      bin: process.execPath,
+      args: rest,
+      useShell: false,
+    };
   }
-  const resolvedBin = rawBin === "node" ? process.execPath : bin;
+  const winBin = process.platform === "win32" && WINDOWS_CMD_BINS.has(rawBin) ? `${rawBin}.cmd` : rawBin;
   return {
-    bin: resolvedBin,
+    bin: winBin,
     args: rest,
-    useShell: process.platform === "win32" && /\.(cmd|bat)$/i.test(resolvedBin),
+    useShell: process.platform === "win32" && /\.(cmd|bat)$/i.test(winBin),
   };
 }
 

@@ -282,21 +282,14 @@ const TOOLS: ToolDef[] = [
 **2. Implement the tool handler**:
 
 ```typescript
-async function handleTool(
-  name: string,
-  args: Record<string, unknown>,
-): Promise<string | StructuredToolOutput | unknown> {
-  switch (name) {
-    case "fetch_data": {
-      const url = String(args.url ?? "");
-      // Use runSafeCommand for CLI calls (always shell: false)
-      const { stdout } = await runSafeCommand("curl", ["-sL", url]);
-      return { output: stdout };
-    }
-    default:
-      throw new Error(`Unknown tool: ${name}`);
-  }
-}
+const HANDLERS: Record<string, (args: Record<string, unknown>) => Promise<unknown>> = {
+  fetch_data: async (args) => {
+    const url = String(args.url ?? "");
+    // Use runSafe for CLI calls (always shell: false)
+    const { stdout } = await runSafe("curl", ["-sL", url]);
+    return { output: stdout };
+  },
+};
 ```
 
 ### Hard Rules for Workers
@@ -462,7 +455,7 @@ Community connectors live in the official **[julius-connector](https://github.co
 
 ### Step 1: Fork the Connector Catalog
 
-Fork [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector) on GitHub.
+Fork [github.com/adavidjulius/julius-connector](https://github.com/adavidjulius/julius-connector) on GitHub (all community & official connectors are hosted there; never add connectors into `Julius/src/`).
 
 ### Step 2: Clone Your Fork
 
@@ -479,7 +472,7 @@ git checkout -b add/<your-connector-id>
 
 ### Step 4: Add Your Connector Package
 
-Copy your tested connector into the `connectors/` directory (starter manifests are also under `templates/`):
+Place your verified connector package under `connectors/<your-connector-id>/` (or scaffold it with `node scripts/make-connector.ts <target> --name <your-connector-id>`):
 
 ```bash
 mkdir -p connectors/<your-connector-id>
@@ -527,23 +520,19 @@ link.<id>.<tool> {"param": "value"}
 - **License**: MIT
 ```
 
-### Step 6: Verify Everything Passes and Rebuild the Index
+### Step 6: Verify & Rebuild Index
 
 ```bash
-# Run smoke test from your Julius clone
-node <path-to-julius>/.agents/skills/connector-maker/scripts/smoke-test.ts "connectors/<your-connector-id>"
-
-# Rebuild index.json and run all registry CI checks
-npm run build-index
-npm run validate
-npm test
-npm run check-index
+# Run single-command catalog verifier and rebuild SHA-256 index
+node scripts/verify.ts "connectors/<your-connector-id>"
+node scripts/build-index.ts
+node scripts/build-index.ts --check
 ```
 
 ### Step 7: Commit and Push
 
 ```bash
-git add connectors/<your-connector-id>/ index.json
+git add connectors/<your-connector-id>/ index.json index.min.json
 git commit -m "feat(connector): add <your-connector-id> connector
 
 - Kind: <provider|mcp|bundle|skill>

@@ -48,7 +48,7 @@ export class ConnectorWorkerHost {
         throw new Error(`Missing installed connector file: ${connectorId}/${relPath}`);
       }
       const actualHex = createHash('sha256').update(readFileSync(fullPath)).digest('hex');
-      if (actualHex !== expHex) {
+      if (actualHex.toLowerCase() !== expHex.toLowerCase()) {
         throw new Error(`SHA-256 verification failed for ${connectorId}/${relPath}`);
       }
     }
