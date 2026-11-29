@@ -268,6 +268,7 @@ export const App: React.FC<AppProps> = ({
   } | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<AttachmentItem[]>([]);
   const pendingLinkConfirmRef = useRef<((allow: boolean) => void) | null>(null);
+  const sessionAllowedActionsRef = useRef<Set<string>>(new Set());
 
   const lastAssistantAnswerRef = useRef<string>('');
   const streamingAnswerRef = useRef<string>('');
@@ -827,6 +828,14 @@ export const App: React.FC<AppProps> = ({
         }
       } else if (kind === 'confirm_action') {
         const actionTitle = event.action || 'action';
+        // Auto-approve if user already chose "Always allow" for this session
+        if (
+          sessionAllowedActionsRef.current.has('*') ||
+          sessionAllowedActionsRef.current.has(actionTitle.toLowerCase())
+        ) {
+          activeBridge.confirmAction(true, false);
+          return;
+        }
         setPendingConfirmation({
           action: actionTitle,
           args: event.args || {},
@@ -965,6 +974,7 @@ export const App: React.FC<AppProps> = ({
     });
 
     activeBridge.on('session_cleared', () => {
+      sessionAllowedActionsRef.current.clear();
       baselineTokensRef.current = 0;
       setContextTokens(0);
       setTurnOutputTokens(0);
@@ -1245,6 +1255,11 @@ export const App: React.FC<AppProps> = ({
           pendingLinkConfirmRef.current = null;
           resolver?.(true);
         } else {
+          if (pendingConfirmation?.action) {
+            sessionAllowedActionsRef.current.add(pendingConfirmation.action.toLowerCase());
+          }
+          // Also mark session-wide auto-allow flag for the current session
+          sessionAllowedActionsRef.current.add('*');
           bridge?.confirmAction(true, true);
         }
         // Retain active operating mode (e.g. auto, manual) — grant session access without switching to accept mode
@@ -1615,6 +1630,7 @@ export const App: React.FC<AppProps> = ({
       }
 
       if (matchesCmd('/clear', ['/c', '/new', '/ne', '/reset'])) {
+        sessionAllowedActionsRef.current.clear();
         turnCommittedRef.current = false;
         resetLiveTurn();
         setMessages([]);
