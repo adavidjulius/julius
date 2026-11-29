@@ -324,7 +324,8 @@ class AnthropicProvider(LLMProvider):
                         usage = chunk.get("usage", {})
                         if isinstance(usage, dict) and usage:
                             delta_in = usage.get("input_tokens")
-                            if isinstance(delta_in, int) and delta_in > 0:
+                            has_cache = ("cache_read_input_tokens" in usage) or ("cache_creation_input_tokens" in usage)
+                            if (isinstance(delta_in, int) and delta_in >= 0 and (delta_in > 0 or has_cache)):
                                 cr = int(usage.get("cache_read_input_tokens", cache_read_tok) or 0)
                                 cc = int(usage.get("cache_creation_input_tokens", cache_create_tok) or 0)
                                 cache_read_tok = cr

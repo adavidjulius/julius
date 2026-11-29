@@ -653,14 +653,16 @@ export const Composer: React.FC<ComposerProps> = ({
         </Box>
         {(() => {
           const brandGreen = theme.brand_electric_green || '#7ed321';
-          const activeTokens =
-            (typeof turnOutputTokens === 'number' && turnOutputTokens > 0)
-              ? turnOutputTokens
-              : (typeof downloadTokens === 'number' && downloadTokens > 0)
+          const hasExplicitTurnTokens = typeof turnOutputTokens === 'number';
+          const activeTokens = hasExplicitTurnTokens
+            ? (turnOutputTokens > 0
+                ? turnOutputTokens
+                : (typeof downloadTokens === 'number' && downloadTokens > 0 ? downloadTokens : 0))
+            : ((typeof downloadTokens === 'number' && downloadTokens > 0)
                 ? downloadTokens
                 : (typeof tokenCount === 'number' && tokenCount > 0)
                   ? tokenCount
-                  : (typeof uploadTokens === 'number' && uploadTokens > 0 ? uploadTokens : 0);
+                  : (typeof uploadTokens === 'number' && uploadTokens > 0 ? uploadTokens : 0));
           const tokenPrefix = '';
 
           if (isWorking) {
@@ -670,7 +672,9 @@ export const Composer: React.FC<ComposerProps> = ({
                 <Box width={1} flexShrink={0} justifyContent="center">
                   <Text bold color={brandGreen}>{arrow}</Text>
                 </Box>
-                <Text bold color={brandGreen}> {tokenPrefix}{formatTokens(activeTokens)}</Text>
+                {activeTokens > 0 && (
+                  <Text bold color={brandGreen}> {tokenPrefix}{formatTokens(activeTokens)}</Text>
+                )}
               </Box>
             );
           }

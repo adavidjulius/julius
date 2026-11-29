@@ -178,12 +178,20 @@ export function saveEnvKey(envVar: string, value: string, workspaceDir?: string)
   }
 }
 
-/** Update ~/.config/julius/config.toml */
+/** Update ~/.julius/config.toml (migrating legacy ~/.config/julius/config.toml and mirroring only if it exists) */
 export function updateConfigTomlModel(modelId: string): void {
-  const cfgPath = join(homedir(), '.config', 'julius', 'config.toml');
+  const juliusHome = process.env.JULIUS_HOME || join(homedir(), '.julius');
+  const cfgDir = juliusHome;
+  const cfgPath = join(cfgDir, 'config.toml');
+  const legacyPath = join(homedir(), '.config', 'julius', 'config.toml');
   try {
-    mkdirSync(join(homedir(), '.config', 'julius'), { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
 
+    if (!existsSync(cfgPath) && existsSync(legacyPath)) {
+      writeFileSync(cfgPath, readFileSync(legacyPath, 'utf-8'), 'utf-8');
+    }
+
+    let updatedContent = '';
     if (existsSync(cfgPath)) {
       let content = readFileSync(cfgPath, 'utf-8');
       if (/^model\s*=\s*/m.test(content)) {
@@ -196,10 +204,13 @@ export function updateConfigTomlModel(modelId: string): void {
       } else {
         content += 'onboarding_completed = true\n';
       }
-      writeFileSync(cfgPath, content, 'utf-8');
+      updatedContent = content;
     } else {
-      const initial = `# Julius Configuration\ntheme = "dark"\nmodel = "${modelId}"\nreduce_motion = false\nonboarding_completed = true\n`;
-      writeFileSync(cfgPath, initial, 'utf-8');
+      updatedContent = `# Julius Configuration\ntheme = "dark"\nmodel = "${modelId}"\nreduce_motion = false\nonboarding_completed = true\n`;
+    }
+    writeFileSync(cfgPath, updatedContent, 'utf-8');
+    if (legacyPath !== cfgPath && existsSync(legacyPath)) {
+      writeFileSync(legacyPath, updatedContent, 'utf-8');
     }
   } catch {
     // Ignore config write failures

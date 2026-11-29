@@ -148,19 +148,11 @@ try:
 except Exception:
     pass
 
-# Safely load configuration settings from .env files (highest priority: cwd > ~/.julius > repo root)
-try:
-    from dotenv import load_dotenv
-    for _env_cand in [
-        Path.cwd() / ".env",
-        Path.home() / ".julius" / ".env",
-        Path.home() / ".Julius" / ".env",
-        Path(__file__).resolve().parent / ".env",
-    ]:
-        if _env_cand.exists():
-            load_dotenv(dotenv_path=_env_cand, override=False)
-except ImportError:
-    pass
+# Safely bootstrap runtime & layered .env via canonical bootstrap module
+from src.bootstrap.runtime import bootstrap_runtime, load_layered_env, resolve_workspace
+from src.config_manager import ConfigManager
+
+_STARTUP_CTX = bootstrap_runtime(inject_environ=True, ensure_stdio=False, reexec_venv=False)
 
 from src.web_agent import WebAgent
 from src.agent_config import AgentConfig, get_default_provider, SUPPORTED_PROVIDERS
@@ -227,6 +219,14 @@ Available Commands:
         print(help_text)
 
 
+class _TrackExplicitProviderAction(argparse.Action):
+    """Record provider value while tracking whether --provider/-p was explicitly passed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "provider_explicit", True)
+
+
 def parse_args(argv: Optional[List[str]] = None):
     # Create argument parser describing Julius CLI
     parser = argparse.ArgumentParser(
@@ -284,16 +284,23 @@ def parse_args(argv: Optional[List[str]] = None):
         default=False,
         help="Launch directly in unrestricted Accept mode (CLI-only; omitted from normal Shift+Tab cycles)"
     )
-    # Query the default provider dynamically
+    # Query the default provider dynamically for help text (preserve default string for CLI compatibility,
+    # while tracking explicit CLI override via provider_explicit so saved config isn't shadowed)
     default_prov = get_default_provider()
+    parser.set_defaults(provider_explicit=False)
     # Add provider argument allowing selection among canonical models
     parser.add_argument(
         # Short and long flag
         "-p", "--provider",
-        # Default to dynamic default provider
+        action=_TrackExplicitProviderAction,
         default=default_prov,
         # Dynamic validation happens in LLMRouter (permits built-in providers and link:<connector>/<model>)
         help=f"LLM provider to use (e.g. {', '.join(SUPPORTED_PROVIDERS[:6])}, link:<connector>/<model>; default: {default_prov})"
+    )
+    parser.add_argument(
+        "-w", "--workspace",
+        default=None,
+        help="Workspace directory path (default: current working directory)",
     )
     # Add max-steps argument to limit execution loop iterations
     parser.add_argument(
@@ -384,7 +391,7 @@ def parse_args(argv: Optional[List[str]] = None):
 
 
 # Function to spawn and run the compiled TypeScript React Ink TUI
-def launch_ts_tui(node_bin: str, model: Optional[str] = None, accept: bool = False) -> int:
+def launch_ts_tui(node_bin: str, model: Optional[str] = None, accept: bool = False, workspace: Optional[str] = None) -> int:
     """Launch the high-performance TypeScript React Ink TUI."""
     import subprocess
     import shutil
@@ -486,11 +493,12 @@ def launch_ts_tui(node_bin: str, model: Optional[str] = None, accept: bool = Fal
     # Remove COLORTERM to prevent terminal color misconfigurations
     env.pop("COLORTERM", None)
 
+    resolved_ws = str(resolve_workspace(workspace))
     if not dist_index.exists():
         # Fall back to tsx JS entrypoint (cross-platform) or tsx CLI shim if available
         tsx_cli_mjs = tui_ts_dir / "node_modules" / "tsx" / "dist" / "cli.mjs"
         if tsx_cli_mjs.is_file():
-            cmd = [node_bin, str(tsx_cli_mjs), str(src_index), "--workspace", os.path.abspath(os.getcwd())]
+            cmd = [node_bin, str(tsx_cli_mjs), str(src_index), "--workspace", resolved_ws]
             if model:
                 cmd.extend(["--model", model])
             if accept:
@@ -500,7 +508,7 @@ def launch_ts_tui(node_bin: str, model: Optional[str] = None, accept: bool = Fal
         tsx_local = tui_ts_dir / "node_modules" / ".bin" / ("tsx.cmd" if os.name == "nt" else "tsx")
         tsx_cand = shutil.which("tsx") or str(tsx_local)
         if tsx_cand and os.path.isfile(tsx_cand) and (os.name == "nt" or os.access(tsx_cand, os.X_OK)):
-            cmd = [tsx_cand, str(src_index), "--workspace", os.path.abspath(os.getcwd())]
+            cmd = [tsx_cand, str(src_index), "--workspace", resolved_ws]
             if model:
                 cmd.extend(["--model", model])
             if accept:
@@ -510,7 +518,7 @@ def launch_ts_tui(node_bin: str, model: Optional[str] = None, accept: bool = Fal
         return 1
 
     cmd = [node_bin, str(dist_index)]
-    cmd.extend(["--workspace", os.path.abspath(os.getcwd())])
+    cmd.extend(["--workspace", resolved_ws])
     # If a specific model was requested
     if model:
         # Append --model argument and model name
@@ -636,6 +644,14 @@ async def main():
     # Parse CLI flags and arguments
     args = parse_args()
 
+    boot_ctx = bootstrap_runtime(workspace=getattr(args, "workspace", None), cli_args=args, inject_environ=True, ensure_stdio=False)
+    provider_explicit = bool(getattr(args, "provider_explicit", False))
+    resolved_provider = (
+        args.provider
+        if provider_explicit
+        else boot_ctx.config_manager.resolve_provider(args.provider or get_default_provider())
+    )
+
     accept_flag = bool(getattr(args, "accept", False))
     # Determine confirm_actions setting based on mode and flags
     confirm_actions = False if (accept_flag or args.no_confirm or args.mode.lower() == "autonomous") else True
@@ -643,7 +659,9 @@ async def main():
     # Build dictionary of configuration options
     config_args = {
         # Model provider name
-        "provider": args.provider,
+        "provider": resolved_provider,
+        # Workspace containment directory
+        "allowed_directory": str(boot_ctx.workspace),
         # Maximum execution steps
         "max_steps": args.max_steps,
         # Confirmation flag
@@ -676,9 +694,9 @@ async def main():
         if node_bin and (dist_index.exists() or tsx_cli_mjs.is_file()) and bool(sys.stdin and sys.stdin.isatty()):
             import subprocess
             if dist_index.exists():
-                cmd = [node_bin, str(dist_index), "--setup", "--workspace", os.path.abspath(os.getcwd())]
+                cmd = [node_bin, str(dist_index), "--setup", "--workspace", str(boot_ctx.workspace)]
             else:
-                cmd = [node_bin, str(tsx_cli_mjs), str(tui_ts_dir / "src" / "index.tsx"), "--setup", "--workspace", os.path.abspath(os.getcwd())]
+                cmd = [node_bin, str(tsx_cli_mjs), str(tui_ts_dir / "src" / "index.tsx"), "--setup", "--workspace", str(boot_ctx.workspace)]
             if getattr(args, "from_installer", False):
                 cmd.append("--from-installer")
             node_dir = str(Path(node_bin).parent)
@@ -850,8 +868,9 @@ async def main():
             node_bin = find_node_executable()
             # If Node.js is installed
             if node_bin:
-                # Launch the TypeScript React Ink TUI
-                ret = launch_ts_tui(node_bin, model=args.provider, accept=accept_flag)
+                # Launch the TypeScript React Ink TUI (pass --model only when explicitly provided on CLI)
+                explicit_model = args.provider if provider_explicit else None
+                ret = launch_ts_tui(node_bin, model=explicit_model, accept=accept_flag, workspace=str(boot_ctx.workspace))
                 # If TUI exited cleanly or was explicitly forced
                 if ret == 0 or force_ts:
                     # Return cleanly
@@ -861,7 +880,7 @@ async def main():
         try:
             from src.cli.v3_tui import launch_v3_tui_async
             # Launch Python Textual TUI asynchronously
-            await launch_v3_tui_async(workspace_dir=".", config=config, initial_task=args.task, ws_url=args.ws)
+            await launch_v3_tui_async(workspace_dir=str(boot_ctx.workspace), config=config, initial_task=args.task, ws_url=args.ws)
             # Return after Textual exits
             return
         # If Textual is not installed

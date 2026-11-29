@@ -524,3 +524,75 @@ async def test_http_auth_and_admin_rbac(temp_env):
         await client.close()
         await server.close()
 
+
+@pytest.mark.asyncio
+async def test_settings_masking_sentinel_preservation_and_daemon_isolation(temp_env):
+    """Verify GET/POST /api/settings secret masking, idle controller close, and per-user ProactiveDaemon scoping."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from src.runtime.controller import AgentController
+    from src.runtime.session_registry import MASKED_SECRET_PLACEHOLDER
+    from src.security.context import SecurityContext
+    from src.services.proactive_daemon import get_proactive_daemon
+
+    root = temp_env["root"]
+    d1 = get_proactive_daemon(workspace=root, user_id="sec_u1")
+    d2 = get_proactive_daemon(workspace=root, user_id="sec_u2")
+    assert d1 is not d2
+
+    app = create_app(workspace=root)
+    app["db"] = temp_env["db"]
+    app["auth_mgr"] = temp_env["auth"]
+    app["audit_logger"] = temp_env["audit"]
+
+    closed_ids: list[str] = []
+
+    class TrackingController(AgentController):
+        async def close(self) -> None:
+            closed_ids.append(self.session_id)
+            await super().close()
+
+    reg = app["session_registry"]
+    reg.create_or_update(session_token="idle_tok", user_id="99", username="idleu", role="user", workspace=root, settings={})
+    ctrl = TrackingController(
+        workspace=root,
+        security_context=SecurityContext.for_web_session(user_id=99, role="user", workspace_root=root, session_id="idle_tok"),
+        emit=lambda *_a, **_k: None,
+        session_id="idle_tok",
+        persist_model_state=False,
+    )
+    reg.attach_controller("idle_tok", ctrl)
+    rec = reg.get("idle_tok")
+    assert rec is not None
+    rec.last_active_at -= 120.0
+    assert await reg.evict_idle_sessions(ttl_seconds=1.0) == 1
+    assert "idle_tok" in closed_ids
+
+    server = TestServer(app)
+    client = TestClient(server)
+    await client.start_server()
+    try:
+        r_signup = await client.post("/api/signup", json={
+            "username": "mask_tester",
+            "email": "mask_tester@example.com",
+            "password": "Password1234!",
+            "confirm_password": "Password1234!",
+        })
+        assert r_signup.status == 200
+
+        await client.post("/api/settings", json={"deepseek_api_key": "sk-unit-secret-777", "model": "deepseek"})
+        got = await (await client.get("/api/settings")).json()
+        assert got["deepseek_api_key"] == MASKED_SECRET_PLACEHOLDER
+
+        for sentinel in (MASKED_SECRET_PLACEHOLDER, "••••••••", "***"):
+            await client.post("/api/settings", json={"deepseek_api_key": sentinel, "model": "gemini"})
+
+        sess_tok = client.session.cookie_jar.filter_cookies(client.make_url("/"))["session_id"].value
+        stored = reg.get(sess_tok)
+        assert stored is not None
+        assert stored.settings["deepseek_api_key"] == "sk-unit-secret-777"
+        assert stored.settings["model"] == "gemini"
+    finally:
+        await client.close()
+        await server.close()
+
+

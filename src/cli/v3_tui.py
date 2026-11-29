@@ -71,6 +71,11 @@ KNOWN_SLASH_COMMANDS = {
 }
 
 AVAILABLE_MODELS = {
+    "minimaxai/minimax-m3.1-flash": {
+        "name": "Minimax-M3.1-Flash",
+        "description": "NVIDIA NIM · High-Speed Reasoning & Fast Multi-Modal Tool Execution",
+        "badge": "nvidia",
+    },
     "nvidia/nemotron-3-ultra-550b-a55b": {
         "name": "Nemotron 3 Ultra 550B",
         "description": "NVIDIA NIM · 550B Flagship Reasoning & Tool Calling (Free)",
@@ -139,6 +144,9 @@ AVAILABLE_MODELS = {
 }
 
 MODEL_ALIASES = {
+    "minimax": "minimaxai/minimax-m3.1-flash",
+    "minimax-flash": "minimaxai/minimax-m3.1-flash",
+    "minimax-m3.1-flash": "minimaxai/minimax-m3.1-flash",
     "nvidia": "nvidia/nemotron-3-ultra-550b-a55b",
     "nemotron": "nvidia/nemotron-3-ultra-550b-a55b",
     "nemotron-550b": "nvidia/nemotron-3-ultra-550b-a55b",

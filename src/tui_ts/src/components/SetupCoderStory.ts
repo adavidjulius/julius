@@ -81,7 +81,7 @@ export const SETUP_STAGES: Record<SetupStage, SetupStageMeta> = {
     dialogues: [
       "Use ↑/↓ or 1–8 to pick your model provider (NVIDIA Nemotron is free to start).",
       "Testing your API key with a quick 5s live handshake before saving...",
-      "Keys stay strictly local inside .env and ~/.config/julius/config.toml.",
+      "Keys stay strictly local inside .env and ~/.julius/config.toml.",
     ],
   },
   verifying: {

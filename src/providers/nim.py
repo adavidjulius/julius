@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 # Canonical NVIDIA NIM Model Catalog & Validated Tool Models
 NVIDIA_MODEL_KIMI_K3 = "moonshotai/kimi-k3.1-pro"
 NVIDIA_MODEL_GEMMA_4 = "google/gemma-4-31b-it"
+NVIDIA_MODEL_MINIMAX_FLASH = "minimaxai/minimax-m3.1-flash"
 NVIDIA_MODEL_NEMOTRON_550B = "nvidia/nemotron-3-ultra-550b-a55b"
 NVIDIA_MODEL_NEMOTRON_LIGHTNING_30B = "nvidia/nemotron-3.5-lightning-30b-a3b"
 NVIDIA_MODEL_NEMOTRON_NANO_OMNI = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
@@ -47,6 +48,7 @@ NVIDIA_MODEL_LLAMA_VISION_90B = "meta/llama-3.2-90b-vision-instruct"
 # Live-tested models with verified native OpenAI tool_calls support on integrate.api.nvidia.com
 VALIDATED_NVIDIA_TOOL_MODELS = (
     NVIDIA_MODEL_KIMI_K3,
+    NVIDIA_MODEL_MINIMAX_FLASH,
     NVIDIA_MODEL_NEMOTRON_550B,
     NVIDIA_MODEL_NEMOTRON_LIGHTNING_30B,
     NVIDIA_MODEL_NEMOTRON_NANO_OMNI,

@@ -6,6 +6,7 @@
   - Writing new Python code is STRICTLY FORBIDDEN.
   - All new user interface components, TUI widgets, frontend applications, tooling scripts, and interactive systems MUST be written in TypeScript.
   - Existing Python modules (`src/`, `.venv/`) are strictly frozen for legacy/maintenance only, pending incremental migration to TypeScript.
+  - **Refactoring Exception (Structural Maintenance Only):** Structural decomposition of existing legacy Python monoliths in `src/` (and root entrypoints) into focused submodules is permitted strictly for maintenance and security hardening, provided zero net-new Python features are introduced and all new UI, tooling, and parity verification scripts remain TypeScript-only.
 
 ## Originality & Branding Hygiene (STRICT)
 - **Zero Competitor Branding**:

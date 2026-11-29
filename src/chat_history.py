@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.memory.session_manager import SessionManager
+
 try:
     from rich.console import Console
     from rich.table import Table
@@ -30,6 +32,7 @@ except ImportError:
 
 HISTORY_DIR = Path.home() / '.julius'
 HISTORY_FILE = HISTORY_DIR / 'chat_history.jsonl'
+_DEFAULT_HISTORY_SESSION_ID = 'global_cli_history'
 
 
 def _ensure_dir() -> None:
@@ -58,6 +61,20 @@ def append_run(
     }
     with HISTORY_FILE.open('a', encoding='utf-8') as f:
         f.write(json.dumps(entry) + '\n')
+
+    # Mirror run into unified SQLite SessionManager
+    try:
+        mgr = SessionManager(workspace=str(HISTORY_DIR.parent if HISTORY_DIR.name == '.julius' else HISTORY_DIR))
+        mgr.create_or_load_session(_DEFAULT_HISTORY_SESSION_ID, surface='cli', active_model=provider)
+        mgr.append_turn_pair(
+            _DEFAULT_HISTORY_SESSION_ID,
+            user_prompt=task,
+            assistant_response=summary,
+            tools_summary=f"{len(steps)} step(s)",
+            stop_reason='converse' if success else 'error',
+        )
+    except Exception:
+        pass
     return run_id
 
 

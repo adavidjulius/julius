@@ -31,15 +31,29 @@ export function sanitizeThought(raw: string): string {
   if (!raw || typeof raw !== 'string') return '';
   let clean = raw.trim();
 
-  // If wrapped in JSON action payload, extract inner thought
-  const mJsonTh = clean.match(/"thought"\s*:\s*"((?:[^"\\]|\\.)*)/);
+  // Extract inner thought only when the payload is actually JSON / fenced JSON
+  const looksLikeJsonPayload =
+    clean.startsWith('{') ||
+    clean.startsWith('```') ||
+    /^json\s*\{/i.test(clean);
+
+  const mJsonTh = looksLikeJsonPayload
+    ? clean.match(/"thought"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/)
+    : null;
   if (mJsonTh && mJsonTh[1]) {
-    clean = mJsonTh[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim();
+    clean = mJsonTh[1]
+      .replace(/\\"/g, '"')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, ' ')
+      .replace(/\\\\/g, '\\')
+      .trim();
   } else {
-    // Extract content from <think>...</think> if present
-    const mThink = clean.match(/<think>([\s\S]*?)(?:<\/think>|$)/i);
-    if (mThink && mThink[1]?.trim()) {
-      clean = mThink[1].trim();
+    // Extract all <think>/<thought>/<reasoning> tag contents if present, otherwise strip stray tags
+    const tagBlocks = [...clean.matchAll(/<(?:think|thought|reasoning)>([\s\S]*?)(?:<\/(?:think|thought|reasoning)>|$)/gi)]
+      .map((m) => (m[1] || '').trim())
+      .filter(Boolean);
+    if (tagBlocks.length > 0 && /^<(?:think|thought|reasoning)>/i.test(clean)) {
+      clean = tagBlocks.join('\n');
     } else {
       clean = clean.replace(/<\/?(?:think|thought|reasoning)>/gi, '');
     }
@@ -50,12 +64,12 @@ export function sanitizeThought(raw: string): string {
     clean = clean.replace(/```[a-zA-Z0-9_-]*/g, '');
     clean = clean.replace(/```/g, '');
 
-    // Strip leading prefixes like "Thought:", "Thinking Process:", "Reasoning:", "Thinking -"
-    clean = stripThinkingPrefix(clean);
+    // Strip leading prefixes like "Thought:", "Thinking Process:", "Reasoning:" while preserving paragraph newlines
+    clean = stripThinkingPrefix(clean, { preserveNewlines: true });
   }
 
-  // Strip unparsed JSON fragments, trailing JSON blocks, braces
-  clean = clean.replace(/json\{[\s\S]*/gi, '');
+  // Strip trailing raw JSON protocol fragments without truncating prose filenames like config.json{...}
+  clean = clean.replace(/(?:^|\s)json\{[\s\S]*/gi, '');
   clean = clean.trim().replace(/^`+|`+$/g, '').trim();
 
   // Reject if the thought is just raw JSON syntax, braces, or protocol markers

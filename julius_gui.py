@@ -28,18 +28,18 @@ from pathlib import Path
 from aiohttp import web, WSMsgType
 from dotenv import load_dotenv
 
-# ── Bootstrap ─────────────────────────────────────────────────────────────────
-# Ensure UTF-8 stdio across Windows/minimal locales before configuring logging
-for _stream_name in ("stdout", "stderr"):
-    _stream = getattr(sys, _stream_name, None)
-    if _stream and hasattr(_stream, "reconfigure"):
-        try:
-            _stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
+# Add the project root to sys.path so that 'src' is importable
+sys.path.insert(0, str(Path(__file__).parent.absolute()))
 
-# Load .env from project root (silently ignored if the file doesn't exist)
-load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+from src.bootstrap.runtime import bootstrap_runtime
+from src.config_manager import ConfigManager, WEB_CONNECTOR_INTEGRATIONS
+from src.constants.defaults import (
+    DEFAULT_CLIENT_MAX_SIZE_BYTES,
+    DEFAULT_GUI_MAX_STEPS,
+    DEFAULT_HOST,
+    DEFAULT_SESSION_TTL_S,
+    DEFAULT_WEB_PORT,
+)
 
 import logging
 logging.basicConfig(
@@ -48,16 +48,7 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 
-# If running in a frozen bundle (py2app or PyInstaller), force Playwright to use bundled browsers.
-if getattr(sys, "frozen", False):
-    _bundle_dir = os.environ.get("RESOURCEPATH") or getattr(sys, "_MEIPASS", None)
-    if _bundle_dir:
-        _bundled_browsers = Path(_bundle_dir) / ".local-browsers"
-        if _bundled_browsers.exists():
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_bundled_browsers)
-
-# Add the project root to sys.path so that 'src' is importable
-sys.path.insert(0, str(Path(__file__).parent.absolute()))
+_GUI_BOOTSTRAP = bootstrap_runtime(inject_environ=True, ensure_stdio=True, reexec_venv=False)
 
 from src.agent_config import AgentConfig
 from src.web_agent import WebAgent
@@ -80,66 +71,49 @@ from src.telemetry.metrics import handle_healthz, handle_readyz, handle_metrics
 from src.action_executor import ActionExecutor
 from src.permission_gate import PermissionGate, PermissionResponse, ActionType
 from src.remote.cluster_executor import ClusterExecutor
+from src.auth.oauth_integrations import (
+    CONNECTOR_APPS,
+    OAUTH_CODES,
+    OAUTH_INTEGRATIONS,
+    OAUTH_TOKENS,
+)
 from src.plugins.registry import get_plugin_registry
 from src.components.widget_portal import WidgetPortal
+from src.runtime.controller import AgentController
+from src.runtime.session_registry import (
+    SessionRegistry,
+    is_masked_placeholder,
+    is_sensitive_setting_key,
+    mask_settings_dict,
+)
+from src.security.context import SecurityContext
 
 
 def _get_env_conf(key: str, default: str = "") -> str:
     """Resolve env var for JULIUS_* configuration."""
     return os.getenv(f"JULIUS_{key}", default)
 
-# Active backend settings (in-memory, synchronized with .env)
-ACTIVE_SETTINGS = {
-    "model": _get_env_conf("DEFAULT_MODEL", "deepseek"),
-    "agentName": _get_env_conf("AGENT_NAME", "Julius"),
-    "agentMode": _get_env_conf("AGENT_MODE", "Autonomous"),
-    "sysPrompt": _get_env_conf("SYSTEM_PROMPT", SYSTEM_PROMPT).replace("\\n", "\n"),
-    "autoApprove": _get_env_conf("AUTO_APPROVE", "true").lower() in ("true", "1", "yes"),
-    "confirmWrites": _get_env_conf("CONFIRM_WRITES", "true").lower() in ("true", "1", "yes"),
-    "temp": float(_get_env_conf("TEMPERATURE", "0.7")),
-    "streaming": _get_env_conf("STREAMING", "true").lower() in ("true", "1", "yes"),
-    "max_steps": int(_get_env_conf("MAX_STEPS", "9999")),
-    "voice_name": _get_env_conf("VOICE_NAME", "Millie"),
-    "voice_rate": int(_get_env_conf("VOICE_RATE", "172")),
-    "stt_language": _get_env_conf("STT_LANGUAGE", "en-US"),
-    "voice_model": _get_env_conf("VOICE_MODEL", "Millie"),
-    "dark": _get_env_conf("DARK_THEME", "false").lower() in ("true", "1", "yes"),
-    "canva_authenticated": os.getenv("CANVA_AUTHENTICATED", "false").lower() in ("true", "1", "yes"),
-    # Millie RVC voice tuning
-    "millie_pitch_shift": int(os.getenv("MILLIE_PITCH_SHIFT", "0")),
-    "millie_index_ratio": float(os.getenv("MILLIE_INDEX_RATIO", "0.75")),
-    "millie_filter_radius": int(os.getenv("MILLIE_FILTER_RADIUS", "3")),
-    "deepseek_api_key": os.getenv("DEEPSEEK_API_KEY", ""),
-    "openai_api_key": os.getenv("OPENAI_API_KEY", ""),
-    "sarvam_api_key": os.getenv("SARVAM_API_KEY", ""),
-    "use_perception": _get_env_conf("USE_PERCEPTION", "true").lower() in ("true", "1", "yes"),
-}
+# OAuth SaaS integration configuration is centralized in src.auth.oauth_integrations
+# (strictly separate from ~/.julius/connectors/ managed by ConnectorManager).
 
-# Dynamically populate connector settings on startup from environment
-CONNECTOR_APPS = ["canva", "youtube", "instagram", "slack", "notion", "github", "gmail", 
-                  "google_calendar", "google_drive", "figma", "trello", "zoom", 
-                  "discord", "hubspot", "jira", "linear", "stripe", "shopify"]
-
-for app_name in CONNECTOR_APPS:
-    env_name = f"{app_name.upper()}_AUTHENTICATED"
-    ACTIVE_SETTINGS[f"{app_name}_authenticated"] = os.getenv(env_name, "false").lower() in ("true", "1", "yes")
-
-# In-memory OAuth database for authorization codes and issued tokens
-OAUTH_CODES = {}  # code -> {client_id, redirect_uri, expires_at}
-OAUTH_TOKENS = {} # access_token -> {client_id, expires_at}
+def _build_default_settings() -> dict:
+    """Build fresh per-session default settings via ConfigManager."""
+    return ConfigManager(workspace=os.getcwd()).build_web_settings()
 
 
-# ── Phase 4: Centralised Production Config ────────────────────────────────────
+# ── Phase 4: Centralised Production Config (backed by ConfigManager) ──────────
+_SERVER_DEFAULTS = _GUI_BOOTSTRAP.config_manager.build_server_config()
+
+
 class ProductionConfig:
-    """Reads all server parameters from environment variables with safe defaults."""
-    MAX_STEPS: int        = int(_get_env_conf("MAX_STEPS", "9999"))
-    _HAS_GUI_DISPLAY: bool = (sys.platform in ("win32", "darwin")) or bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
-    HEADLESS: bool        = _get_env_conf("HEADLESS", "false" if _HAS_GUI_DISPLAY else "true").lower() in ("true", "1", "yes")
-    HOST: str             = _get_env_conf("HOST", "127.0.0.1")
-    PORT: int             = int(_get_env_conf("WS_PORT", "8080"))
-    CLIENT_MAX_SIZE: int  = int(_get_env_conf("CLIENT_MAX_SIZE", str(100 * 1024 * 1024)))  # 100 MB
-    VOICE_ENABLED: bool   = _get_env_conf("VOICE_ENABLED", "true").lower() in ("true", "1", "yes")
-    PROFILE_DIR: str      = _get_env_conf("PROFILE_DIR", "")
+    """Reads all server parameters from unified ConfigManager & defaults."""
+    MAX_STEPS: int        = _SERVER_DEFAULTS.max_steps
+    HEADLESS: bool        = _SERVER_DEFAULTS.headless
+    HOST: str             = _SERVER_DEFAULTS.host or DEFAULT_HOST
+    PORT: int             = _SERVER_DEFAULTS.port or DEFAULT_WEB_PORT
+    CLIENT_MAX_SIZE: int  = _SERVER_DEFAULTS.client_max_size or DEFAULT_CLIENT_MAX_SIZE_BYTES
+    VOICE_ENABLED: bool   = _SERVER_DEFAULTS.voice_enabled
+    PROFILE_DIR: str      = _SERVER_DEFAULTS.profile_dir
 
 
 # ── Phase 3: Secure attachment helper ────────────────────────────────────────
@@ -166,11 +140,19 @@ def save_safe_attachment(workspace_path: str, file_name: str, base64_data: str) 
     return target_path
 
 
-# ── In-Memory Sessions Registry ──────────────────────────────────────────────
-SESSIONS = {}  # session_id -> { "username": username, "workspace": workspace_path, "settings": settings_dict }
+# ── App-Scoped Sessions Registry ─────────────────────────────────────────────
 REQUIRE_AUTH = True  # Production-grade multi-user auth enabled
 
-def get_session(request: web.Request) -> dict | None:
+
+def get_session_registry(request: web.Request) -> SessionRegistry:
+    registry = request.app.get("session_registry")
+    if registry is None:
+        registry = SessionRegistry(settings_loader=load_settings_from_workspace)
+        request.app["session_registry"] = registry
+    return registry
+
+
+def _extract_session_token(request: web.Request) -> str:
     session_id = request.cookies.get("session_id")
     if not session_id:
         auth_header = request.headers.get("Authorization", "")
@@ -178,10 +160,15 @@ def get_session(request: web.Request) -> dict | None:
             session_id = auth_header[7:].strip()
         elif "token" in request.query:
             session_id = request.query.get("token", "").strip()
+    return session_id or ""
 
+
+def get_session(request: web.Request) -> dict | None:
+    session_id = _extract_session_token(request)
     if not session_id:
         return None
 
+    registry = get_session_registry(request)
     auth_mgr: AuthManager = request.app.get("auth_mgr")
     if auth_mgr:
         res = auth_mgr.validate_session(session_id)
@@ -196,20 +183,19 @@ def get_session(request: web.Request) -> dict | None:
                 Path(workspace_path).mkdir(parents=True, exist_ok=True)
                 (Path(workspace_path) / ".julius").mkdir(parents=True, exist_ok=True)
 
-            settings = load_settings_from_workspace(workspace_path)
-            return {
-                "user_id": user_id,
-                "username": user.username,
-                "email": user.email or "",
-                "role": role,
-                "workspace": workspace_path,
-                "session_token": session_id,
-                "settings": settings,
-            }
+            record = registry.create_or_update(
+                session_token=session_id,
+                user_id=user_id,
+                username=user.username,
+                email=user.email or "",
+                role=role,
+                workspace=workspace_path,
+            )
+            return record.to_session_dict()
 
-    # Fallback to legacy in-memory SESSIONS
-    if session_id in SESSIONS:
-        return SESSIONS[session_id]
+    record = registry.get(session_id)
+    if record is not None:
+        return record.to_session_dict()
 
     return None
 
@@ -220,107 +206,18 @@ def get_session_workspace(request: web.Request) -> str:
     return request.app.get("workspace", "")
 
 def load_settings_from_workspace(workspace_path: str) -> dict:
-    import os
-    from pathlib import Path
-    
-    settings = {
-        "model": os.getenv("JULIUS_DEFAULT_MODEL", "deepseek"),
-        "agentName": "Julius",
-        "agentMode": "Autonomous",
-        "sysPrompt": SYSTEM_PROMPT,
-        "autoApprove": True,
-        "confirmWrites": True,
-        "temp": 0.7,
-        "streaming": True,
-        "max_steps": 9999,
-        "voice_name": "Millie",
-        "voice_rate": 172,
-        "stt_language": "en-US",
-        "voice_model": "Millie",
-        "dark": False,
-        "canva_authenticated": False,
-        "millie_pitch_shift": 0,
-        "millie_index_ratio": 0.75,
-        "millie_filter_radius": 3,
-        "sarvam_api_key": "",
-        "use_perception": True,
-    }
-    
-    # Add connectors
-    for app in CONNECTOR_APPS:
-        settings[f"{app}_authenticated"] = False
-
-    # Try loading from workspace-specific .env file
-    env_path = Path(workspace_path) / ".env"
-    if env_path.exists():
-        try:
-            with env_path.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    k = k.strip()
-                    v = v.strip().strip('"').strip("'")
-                    v = v.replace("\r\n", "\n").replace("\\n", "\n")
-                    
-                    env_to_key = {
-                        "JULIUS_DEFAULT_MODEL": "model",
-                        "JULIUS_AGENT_NAME": "agentName",
-                        "JULIUS_AGENT_MODE": "agentMode",
-                        "JULIUS_SYSTEM_PROMPT": "sysPrompt",
-                        "JULIUS_AUTO_APPROVE": "autoApprove",
-                        "JULIUS_CONFIRM_WRITES": "confirmWrites",
-                        "JULIUS_TEMPERATURE": "temp",
-                        "JULIUS_STREAMING": "streaming",
-                        "JULIUS_MAX_STEPS": "max_steps",
-                        "JULIUS_VOICE_NAME": "voice_name",
-                        "JULIUS_VOICE_RATE": "voice_rate",
-                        "JULIUS_STT_LANGUAGE": "stt_language",
-                        "JULIUS_VOICE_MODEL": "voice_model",
-                        "JULIUS_DARK_THEME": "dark",
-                        "CANVA_AUTHENTICATED": "canva_authenticated",
-                        "MILLIE_PITCH_SHIFT": "millie_pitch_shift",
-                        "MILLIE_INDEX_RATIO": "millie_index_ratio",
-                        "MILLIE_FILTER_RADIUS": "millie_filter_radius",
-                        "SARVAM_API_KEY": "sarvam_api_key",
-                        "JULIUS_USE_PERCEPTION": "use_perception",
-                    }
-                    for app in CONNECTOR_APPS:
-                        env_to_key[f"{app.upper()}_AUTHENTICATED"] = f"{app}_authenticated"
-                        env_to_key[f"{app.upper()}_ACCESS_TOKEN"] = f"{app}_access_token"
-                        env_to_key[f"{app.upper()}_REFRESH_TOKEN"] = f"{app}_refresh_token"
-
-                    if k in env_to_key:
-                        sett_key = env_to_key[k]
-                        default_val = settings.get(sett_key)
-                        if isinstance(default_val, bool):
-                            settings[sett_key] = v.lower() in ("true", "1", "yes")
-                        elif isinstance(default_val, int):
-                            try:
-                                settings[sett_key] = int(v)
-                            except ValueError:
-                                pass
-                        elif isinstance(default_val, float):
-                            try:
-                                settings[sett_key] = float(v)
-                            except ValueError:
-                                pass
-                        else:
-                            settings[sett_key] = v
-        except Exception as e:
-            print(f"Error loading settings from {env_path}: {e}")
-            
-    return settings
+    return ConfigManager(workspace=workspace_path).build_web_settings()
 
 def get_session_settings(request: web.Request) -> dict:
-    session_id = request.cookies.get("session_id")
-    if session_id and session_id in SESSIONS:
-        session_data = SESSIONS[session_id]
-        if "settings" not in session_data:
-            session_data["settings"] = load_settings_from_workspace(session_data["workspace"])
-        return session_data["settings"]
-    return ACTIVE_SETTINGS
+    session_id = _extract_session_token(request)
+    registry = get_session_registry(request)
+    if session_id and registry.get(session_id) is not None:
+        return registry.get_settings(session_id, request.app.get("workspace", ""))
+    session = get_session(request)
+    if session and isinstance(session.get("settings"), dict):
+        return session["settings"]
+    fallback_ws = request.app.get("workspace", "")
+    return load_settings_from_workspace(fallback_ws) if fallback_ws else _build_default_settings()
 
 
 def hash_password(password: str) -> str:
@@ -368,14 +265,15 @@ async def api_login_handler(request: web.Request) -> web.Response:
         (Path(workspace_path) / ".julius").mkdir(parents=True, exist_ok=True)
 
     settings = load_settings_from_workspace(workspace_path)
-    SESSIONS[raw_token] = {
-        "username": user.username,
-        "user_id": user_id,
-        "role": role,
-        "workspace": workspace_path,
-        "settings": settings,
-        "login_time": time.time()
-    }
+    get_session_registry(request).create_or_update(
+        session_token=raw_token,
+        user_id=user_id,
+        username=user.username,
+        email=user.email or "",
+        role=role,
+        workspace=workspace_path,
+        settings=settings,
+    )
 
     response = web.json_response({
         "success": True,
@@ -431,14 +329,15 @@ async def api_signup_handler(request: web.Request) -> web.Response:
     (Path(workspace_path) / ".julius").mkdir(parents=True, exist_ok=True)
 
     settings = load_settings_from_workspace(workspace_path)
-    SESSIONS[raw_token] = {
-        "username": username,
-        "user_id": user_id,
-        "role": "user",
-        "workspace": workspace_path,
-        "settings": settings,
-        "login_time": time.time()
-    }
+    get_session_registry(request).create_or_update(
+        session_token=raw_token,
+        user_id=user_id,
+        username=username,
+        email=email,
+        role="user",
+        workspace=workspace_path,
+        settings=settings,
+    )
 
     response = web.json_response({
         "success": True,
@@ -655,15 +554,15 @@ async def api_sso_callback_handler(request: web.Request) -> web.Response:
     )
 
     settings = load_settings_from_workspace(workspace_path)
-    SESSIONS[raw_token] = {
-        "user_id": user.id,
-        "username": user.username,
-        "email": user.email,
-        "role": user.role,
-        "workspace": workspace_path,
-        "settings": settings,
-        "login_time": time.time(),
-    }
+    get_session_registry(request).create_or_update(
+        session_token=raw_token,
+        user_id=user.id,
+        username=user.username,
+        email=user.email or "",
+        role=user.role,
+        workspace=workspace_path,
+        settings=settings,
+    )
 
     secure_cookies = os.getenv("JULIUS_SECURE_COOKIES", "false").lower() in ("true", "1", "yes")
     session_ttl = int(os.getenv("JULIUS_SESSION_TTL", "2592000"))
@@ -690,7 +589,7 @@ async def api_logout_handler(request: web.Request) -> web.Response:
     if session_id:
         if auth_mgr:
             auth_mgr.logout(session_id)
-        SESSIONS.pop(session_id, None)
+        get_session_registry(request).remove(session_id)
 
     response = web.json_response({"success": True, "redirect": "/login"})
     response.del_cookie("session_id", path="/")
@@ -877,15 +776,45 @@ async def api_widget_render_handler(request: web.Request) -> web.Response:
 
 # ── Phase 1: App-level LLM client store & graceful shutdown ──────────────────
 async def cleanup_ctx(app: web.Application):
-    """Async context manager: yields for app lifetime, cleans up LLM clients on exit."""
+    """Async context manager: yields for app lifetime, reaps idle sessions, cleans up on exit."""
     # Start background watcher for hot-reloadable plugins
     plugin_reg = app.get("plugin_registry")
     if plugin_reg:
         asyncio.create_task(plugin_reg.start_watcher())
 
+    reaper_task: asyncio.Task[None] | None = None
+    registry = app.get("session_registry")
+    if isinstance(registry, SessionRegistry):
+        async def _idle_reaper() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(60.0)
+                    evicted = await registry.evict_idle_sessions()
+                    if evicted:
+                        logging.getLogger(__name__).info("Evicted %d idle web session(s)", evicted)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logging.getLogger(__name__).debug("Idle session reaper error: %s", exc)
+
+        reaper_task = asyncio.create_task(_idle_reaper())
+
     yield  # server runs here
 
     # ── shutdown ──────────────────────────────────────────────────────────────
+    if reaper_task and not reaper_task.done():
+        reaper_task.cancel()
+        try:
+            await reaper_task
+        except asyncio.CancelledError:
+            pass
+
+    if isinstance(registry, SessionRegistry):
+        try:
+            await registry.close_all()
+        except Exception as exc:
+            logging.getLogger(__name__).debug("SessionRegistry close_all error: %s", exc)
+
     if plugin_reg:
         try:
             await plugin_reg.stop_watcher()
@@ -924,6 +853,13 @@ async def cleanup_ctx(app: web.Application):
         if not task.done():
             task.cancel()
     tasks.clear()
+
+
+async def _on_app_cleanup(app: web.Application) -> None:
+    """Explicit aiohttp on_cleanup hook ensuring SessionRegistry resources close on shutdown."""
+    registry = app.get("session_registry")
+    if isinstance(registry, SessionRegistry):
+        await registry.close_all()
 
 
 # ── Phase 2: WebSocket handler with safe task lifecycle & user isolation ──────
@@ -966,6 +902,15 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
         emit_event=lambda ev: asyncio.create_task(ws.send_json(ev))
     )
 
+    # ── Safe WebSocket send helper ────────────────────────────────────────────
+    async def safe_send(payload: dict) -> bool:
+        """Send a JSON payload over WebSocket, ignoring closed-connection errors."""
+        try:
+            await ws.send_json(payload)
+            return True
+        except Exception:
+            return False
+
     # ── Event forwarder ──────────────────────────────────────────────────────
     def handle_event(event: dict) -> None:
         nonlocal done_emitted, voice_active
@@ -985,6 +930,36 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                     old_speak_task.cancel()
                 task = asyncio.create_task(_voice_speak(speak_text))
                 request.app["active_tts_tasks"][session_id] = task
+
+    def _emit_controller_event(msg_type: str, payload: dict) -> None:
+        if msg_type in ("prompt_finished", "confirmation_ack", "question_ack"):
+            return
+        try:
+            asyncio.create_task(safe_send({"type": msg_type, **payload}))
+        except Exception as exc:
+            print(f"WS controller emit error [{session_id[:8]}]: {exc}")
+
+    base_sec_ctx = SecurityContext.for_web_session(
+        user_id=user_id,
+        role=user_role,
+        workspace_root=workspace,
+        session_id=session_id,
+        mode="supervised",
+        accept_mode_allowed=False,
+    )
+    controller = AgentController(
+        workspace=workspace,
+        security_context=base_sec_ctx,
+        emit=_emit_controller_event,
+        raw_event_handler=handle_event,
+        config_manager=ConfigManager(workspace=workspace),
+        permission_gate=session_permission_gate,
+        cluster_executor=request.app.get("cluster_executor"),
+        session_id=session_id,
+        initial_model=settings.get("model", os.getenv("JULIUS_DEFAULT_MODEL", "deepseek")),
+        persist_model_state=False,
+    )
+    get_session_registry(request).attach_controller(session_id, controller)
 
     # ── Attachment helper (uses WorkspaceSandbox) ──────────────────────────
     def handle_attachments(attachments: list | dict | None) -> None:
@@ -1064,28 +1039,24 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             abort_hotkey="",
             use_perception=settings.get("use_perception", True),
         )
-        agent = WebAgent(config=config, on_event=handle_event, shared_client=client)
-
-        # Inject role-aware ActionExecutor with PermissionGate and ClusterExecutor
-        cluster_exec = request.app.get("cluster_executor")
-        agent.action_executor = ActionExecutor(
-            workspace_root=workspace,
-            user_role=user_role,
+        sys_prompt = settings.get("sysPrompt", "").strip() or None
+        controller.security_context = SecurityContext.for_web_session(
             user_id=user_id,
-            permission_gate=session_permission_gate,
-            cluster_executor=cluster_exec,
+            role=user_role,
+            workspace_root=workspace,
+            session_id=session_id,
+            mode="auto" if mode == "Autonomous" else "supervised",
+            accept_mode_allowed=False,
         )
-
-        if hasattr(agent, "browser_engine"):
-            agent.browser_engine._session_id = session_id
-
-        sys_prompt = settings.get("sysPrompt", "").strip()
-        if sys_prompt:
-            agent.system_prompt = sys_prompt
-        else:
-            agent.system_prompt = None
-
-        return agent
+        new_agent = controller.initialize_agent(
+            shared_client=client,
+            system_prompt=sys_prompt,
+            agent_config=config,
+            mode_override="auto" if mode == "Autonomous" else "supervised",
+        )
+        if hasattr(new_agent, "browser_engine"):
+            new_agent.browser_engine._session_id = session_id
+        return new_agent
 
     # ── Session-level task queue management ───────────────────────────────────
     session_queue = []
@@ -1208,20 +1179,35 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             return None
 
 
-    # ── Safe WebSocket send helper ────────────────────────────────────────────
-    async def safe_send(payload: dict) -> bool:
-        """Send a JSON payload over the WebSocket, silently ignoring errors when
-        the connection has already been closed by the client."""
+    # ── Unified WS turn execution helper (shared by start_task & follow_up) ─
+    async def _run_turn_coro(_agent: WebAgent, _text: str, _img: str | None) -> None:
+        nonlocal done_emitted
         try:
-            await ws.send_json(payload)
-            return True
-        except Exception:
-            # Connection closed while agent was still running — ignore
-            return False
+            result = await _agent.run(_text, image_path=_img)
+            if not done_emitted:
+                await safe_send({
+                    "type": "done",
+                    "success": result.success,
+                    "summary": result.summary,
+                })
+        except asyncio.CancelledError:
+            print(f"Agent task cancelled [{session_id[:8]}]")
+        except Exception as exc:
+            provider_name = _agent.config.provider
+            client = user_clients.get(provider_name)
+            if client and not client.is_initialized:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+                user_clients.pop(provider_name, None)
+            if not done_emitted:
+                await safe_send({"type": "error", "message": str(exc)})
 
     # ── Main message loop ────────────────────────────────────────────────────
     try:
         async for msg in ws:
+            get_session_registry(request).touch(session_id)
             if msg.type == WSMsgType.TEXT:
                 try:
                     data = json.loads(msg.data)
@@ -1231,176 +1217,83 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
 
                 msg_type = data.get("type")
 
-                # ── start_task ──────────────────────────────────────────────
-                if msg_type == "start_task":
-                    task_text = data.get("task", "").strip()
-                    if not task_text:
+                # ── start_task / follow_up (unified controller path) ───────
+                if msg_type in ("start_task", "follow_up"):
+                    prompt_key = "task" if msg_type == "start_task" else "text"
+                    task_text = (data.get(prompt_key) or "").strip()
+                    if msg_type == "start_task" and not task_text:
                         continue
+                    if msg_type == "start_task":
+                        await safe_send({"type": "task_title", "title": "Thinking..."})
 
-                    # Emit a placeholder title immediately; the agent will set the real title
-                    await safe_send({"type": "task_title", "title": "Thinking..."})
-
-                    raw_provider = (data.get("model") or data.get("provider") or settings.get("model", os.getenv("JULIUS_DEFAULT_MODEL", "deepseek"))).strip().lower()
+                    raw_provider = (
+                        data.get("model")
+                        or data.get("provider")
+                        or settings.get("model", os.getenv("JULIUS_DEFAULT_MODEL", "deepseek"))
+                    ).strip().lower()
                     provider = "ollama" if raw_provider in ("llama", "local", "ollama") else raw_provider
                     handle_attachments(data.get("attachments") or data.get("attachment"))
 
                     try:
+                        controller.active_model = provider
                         client = await get_client(provider)
-                        await client.new_chat()
-                        task_mode = data.get("mode") or settings.get("agentMode", "Supervised")
-                        agent = make_agent(provider, mode_override=task_mode)
+                        if msg_type == "start_task":
+                            await client.new_chat()
+                        if msg_type == "start_task" or not agent or getattr(agent.config, "provider", None) != provider:
+                            task_mode = data.get("mode") or settings.get("agentMode", "Supervised")
+                            agent = make_agent(provider, mode_override=task_mode)
                     except Exception as prep_exc:
                         print(f"Error initializing agent for provider {provider}: {prep_exc}")
                         await safe_send({"type": "error", "message": f"Failed to initialize agent ({provider}): {prep_exc}"})
                         continue
-                    done_emitted = False
 
-                    _agent_ref = agent  # capture for closure
-                    image_path = _get_and_save_camera_image(data)
-
-                    async def run_agent(_agent=_agent_ref, _task=task_text, _img=image_path):
-                        nonlocal done_emitted
-                        try:
-                            result = await _agent.run(_task, image_path=_img)
-                            if not done_emitted:
-                                await safe_send({
-                                    "type": "done",
-                                    "success": result.success,
-                                    "summary": result.summary,
-                                })
-                        except asyncio.CancelledError:
-                            print(f"Agent task cancelled [{session_id[:8]}]")
-                        except Exception as exc:
-                            provider_name = _agent.config.provider
-                            client = user_clients.get(provider_name)
-                            if client and not client.is_initialized:
-                                print(f"Resetting client for provider '{provider_name}': {exc}")
-                                try:
-                                    await client.close()
-                                except Exception:
-                                    pass
-                                user_clients.pop(provider_name, None)
-                            if not done_emitted:
-                                await safe_send({"type": "error", "message": str(exc)})
-
-                    queue_requested = data.get("queue", False)
-                    enqueue_or_run(lambda: run_agent(), queue_requested)
+                    if task_text:
+                        agent._aborted = False
+                        done_emitted = False
+                        image_path = _get_and_save_camera_image(data)
+                        queue_requested = data.get("queue", False)
+                        enqueue_or_run(
+                            lambda _a=agent, _t=task_text, _i=image_path: _run_turn_coro(_a, _t, _i),
+                            queue_requested,
+                        )
 
                 # ── terminate ───────────────────────────────────────────────
                 elif msg_type == "terminate":
                     print(f"Received terminate command for session [{session_id[:8]}]")
-                    # 1. Cancel active agent task
                     old_task = active_tasks.pop(session_id, None)
                     if old_task and not old_task.done():
                         old_task.cancel()
-                        print(f"Cancelled active agent task on terminate [{session_id[:8]}]")
-
-                    # 2. Terminate the agent's running processes and cancel futures
-                    if agent:
-                        # Keep executor and browser processes alive
-                        if hasattr(agent, "_confirm_future") and agent._confirm_future and not agent._confirm_future.done():
-                            agent._confirm_future.cancel()
-                        if hasattr(agent, "_question_future") and agent._question_future and not agent._question_future.done():
-                            agent._question_future.cancel()
-                        if hasattr(agent, "_human_future") and agent._human_future and not agent._human_future.done():
-                            agent._human_future.cancel()
-                    
-                    # 3. Notify the client that the task has been terminated
+                    controller.cancel_action()
                     await safe_send({"type": "done", "success": False, "summary": "Task terminated by user."})
 
                 # ── action_response ─────────────────────────────────────────
                 elif msg_type == "action_response":
                     allow = data.get("allow", None)
                     answer = data.get("answer", None)
-                    if allow is not None and agent and hasattr(agent, "_confirm_future") and agent._confirm_future:
-                        if not agent._confirm_future.done():
-                            agent._confirm_future.set_result(allow)
-                            print(f"[WebSocket] Confirmation response received: allow={allow}")
-                    if answer is not None and agent:
-                        if hasattr(agent, "set_question_result"):
-                            agent.set_question_result(str(answer))
-                        elif hasattr(agent, "_question_future") and agent._question_future and not agent._question_future.done():
-                            agent._question_future.set_result(str(answer))
-                        elif hasattr(agent, "_human_future") and agent._human_future and not agent._human_future.done():
-                            agent._human_future.set_result(str(answer))
-                        print(f"[WebSocket] Question/Human answer resolved from action_response: {str(answer)[:80]}")
+                    if allow is not None:
+                        controller.confirm_action(bool(allow), always_allow=bool(data.get("always_allow", False)))
+                    if answer is not None:
+                        controller.answer_question(str(answer))
 
-                # ── Phase 1.1: permission_response ──────────────────────────
+                # ── permission_response ────────────────────────────────────
                 elif msg_type in ("permission_response", "agent.permission_response"):
                     call_id = data.get("call_id", "")
                     decision = data.get("response") or data.get("decision")
                     if not decision:
                         decision = "approve_once" if data.get("allow") else "reject"
-                    resolved = session_permission_gate.resolve_permission(call_id, decision)
-                    print(f"[WebSocket] PermissionGate resolved call {call_id[:8]} with {decision} (success={resolved})")
+                    controller.resolve_permission(str(call_id), str(decision))
 
-                # ── Phase 4.1: audio.interrupt / voice_interrupt (Barge-In) ──
+                # ── audio.interrupt / voice_interrupt (Barge-In) ────────────
                 elif msg_type in ("audio.interrupt", "voice_interrupt", "barge_in"):
                     was_speaking = voice_manager.interrupt(session_id)
                     old_speak_task = request.app.setdefault("active_tts_tasks", {}).pop(session_id, None)
                     if old_speak_task and not old_speak_task.done():
                         old_speak_task.cancel()
                     await safe_send({"type": "audio.interrupted", "session_id": session_id, "was_speaking": was_speaking})
-                    print(f"🎤 [WebSocket] Voice Barge-In interruption processed for [{session_id[:8]}]")
 
                 # ── human_response / question_response ──────────────────────
                 elif msg_type in ("human_response", "question_response"):
-                    answer = data.get("answer", "")
-                    if agent:
-                        if hasattr(agent, "set_question_result"):
-                            agent.set_question_result(str(answer))
-                        elif hasattr(agent, "_question_future") and agent._question_future and not agent._question_future.done():
-                            agent._question_future.set_result(str(answer))
-                        elif hasattr(agent, "_human_future") and agent._human_future and not agent._human_future.done():
-                            agent._human_future.set_result(str(answer))
-                        print(f"[WebSocket] Human/Question response received: {str(answer)[:80]}")
-
-                # ── follow_up ───────────────────────────────────────────────
-                elif msg_type == "follow_up":
-                    follow_up_text = data.get("text", "").strip()
-                    raw_provider = (data.get("model") or data.get("provider") or settings.get("model", os.getenv("JULIUS_DEFAULT_MODEL", "deepseek"))).strip().lower()
-                    provider = "ollama" if raw_provider in ("llama", "local", "ollama") else raw_provider
-                    print(f"User follow-up [{session_id[:8]}]: {follow_up_text[:80]} (provider: {provider})")
-
-                    handle_attachments(data.get("attachments") or data.get("attachment"))
-
-                    if not agent or getattr(agent.config, "provider", None) != provider:
-                        await get_client(provider)
-                        task_mode = data.get("mode") or settings.get("agentMode", "Supervised")
-                        agent = make_agent(provider, mode_override=task_mode)
-
-                    if follow_up_text:
-                        agent._aborted = False
-                        done_emitted = False
-                        _agent_ref = agent
-                        image_path = _get_and_save_camera_image(data)
-
-                        async def run_follow_up(_agent=_agent_ref, _text=follow_up_text, _img=image_path):
-                            nonlocal done_emitted
-                            try:
-                                result = await _agent.run(_text, image_path=_img)
-                                if not done_emitted:
-                                    await safe_send({
-                                        "type": "done",
-                                        "success": result.success,
-                                        "summary": result.summary,
-                                    })
-                            except asyncio.CancelledError:
-                                print(f"Follow-up task cancelled [{session_id[:8]}]")
-                            except Exception as exc:
-                                provider_name = _agent.config.provider
-                                client = user_clients.get(provider_name)
-                                if client and not client.is_initialized:
-                                    try:
-                                        await client.close()
-                                    except Exception:
-                                        pass
-                                    user_clients.pop(provider_name, None)
-                                if not done_emitted:
-                                    await safe_send({"type": "error", "message": str(exc)})
-
-                        queue_requested = data.get("queue", False)
-                        enqueue_or_run(lambda: run_follow_up(), queue_requested)
+                    controller.answer_question(str(data.get("answer", "")))
 
                 # ── set_model ───────────────────────────────────────────────
                 elif msg_type == "set_model":
@@ -1408,15 +1301,17 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                     new_model = "ollama" if raw_model in ("llama", "local", "ollama") else raw_model
                     if new_model:
                         settings["model"] = new_model
-                        agent = None  # Reset agent so subsequent messages use the newly selected provider
-                        print(f"[{session_id[:8]}] Active model switched to: {new_model}")
+                        await controller.switch_model(new_model)
+                        if controller.agent is not None:
+                            controller.agent.config.provider = new_model
+                        agent = controller.agent
                         await safe_send({"type": "model_changed", "model": new_model})
 
                 # ── get_models ──────────────────────────────────────────────
                 elif msg_type == "get_models":
                     try:
-                        from src.providers import list_providers
-                        providers = list_providers()
+                        avail = await controller.get_available_models(probe_local=False)
+                        providers = [m["id"] for m in avail]
                     except Exception:
                         providers = ["ollama", "deepseek", "gemini", "chatgpt", "grok", "kimi", "perplexity"]
                     if "ollama" not in providers:
@@ -1425,8 +1320,13 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                     await safe_send({
                         "type": "models_list",
                         "current": current,
-                        "models": providers
+                        "models": providers,
                     })
+
+                # ── unified controller slash/telemetry/mode actions ────────
+                elif msg_type in ("set_mode", "clear", "new", "context", "cost", "compact", "vitals", "alerts", "doctor", "undo"):
+                    await controller.handle_command({"action": msg_type, **data})
+                    agent = controller.agent
 
                 # ── camera_frame ────────────────────────────────────────────
                 elif msg_type == "camera_frame":
@@ -1584,14 +1484,16 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
     finally:
         # Phase 2: guaranteed cleanup on any disconnect
         print(f"WS disconnected [{session_id[:8]}] — cleaning up.")
-        # if agent:
-        #     agent._aborted = True
-        #     if hasattr(agent, "executor") and agent.executor:
-        #         try:
-        #             agent.executor.close()
-        #             print(f"Closed agent executor (terminated shell process group) on disconnect [{session_id[:8]}]")
-        #         except Exception as exc:
-        #             print(f"Error closing executor: {exc}")
+        try:
+            reg = get_session_registry(request)
+            rec = reg.get(session_id)
+            if rec is not None and rec.controller is controller:
+                rec.controller = None
+            close_fn = getattr(controller, "close", None) or getattr(controller, "shutdown", None)
+            if callable(close_fn):
+                await close_fn()
+        except Exception as _ctrl_exc:
+            print(f"Error closing controller on WS disconnect [{session_id[:8]}]: {_ctrl_exc}")
 
         # Phase 5: clean up voice session
         voice_manager.stop_session(session_id)
@@ -1605,6 +1507,10 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
             queue_worker_task.cancel()
         session_queue.clear()
 
+        orphan = active_tasks.pop(session_id, None)
+        if orphan and not orphan.done():
+            orphan.cancel()
+
         # Clean up session-scoped temp screenshots
         try:
             import tempfile, shutil
@@ -1614,11 +1520,6 @@ async def websocket_handler(request: web.Request) -> web.WebSocketResponse:
                 print(f"Cleaned up temp session dir: {session_tmp}")
         except Exception as _cleanup_exc:
             print(f"Could not clean up session temp dir: {_cleanup_exc}")
-
-        # orphan = active_tasks.pop(session_id, None)
-        # if orphan and not orphan.done():
-        #     orphan.cancel()
-        #     print(f"Cancelled agent task for disconnected session {session_id[:8]}")
 
         request.app.setdefault("active_websockets", set()).discard(ws)
     return ws
@@ -1649,9 +1550,9 @@ async def get_settings_handler(request: web.Request) -> web.Response:
     session = get_session(request)
     if not session:
         return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
-        
+
     settings = get_session_settings(request)
-    return web.json_response(settings, headers=headers)
+    return web.json_response(mask_settings_dict(settings), headers=headers)
 
 
 async def post_settings_handler(request: web.Request) -> web.Response:
@@ -1659,13 +1560,16 @@ async def post_settings_handler(request: web.Request) -> web.Response:
     session = get_session(request)
     if not session:
         return web.json_response({"error": "Unauthorized"}, status=401, headers=headers)
-        
+
     try:
         data = await request.json()
-        
-        # Update in-memory active settings registry
+
+        # Update ONLY the authenticated session's settings (never global mutable state)
         settings = get_session_settings(request)
+        updated_secret_keys: set[str] = set()
         for key, value in data.items():
+            if is_masked_placeholder(value):
+                continue
             if key in settings:
                 default_val = settings[key]
                 if isinstance(default_val, bool):
@@ -1676,14 +1580,14 @@ async def post_settings_handler(request: web.Request) -> web.Response:
                     settings[key] = float(value)
                 else:
                     settings[key] = str(value)
+                if is_sensitive_setting_key(key):
+                    updated_secret_keys.add(key)
+            elif is_sensitive_setting_key(key) and value not in (None, ""):
+                settings[key] = str(value)
+                updated_secret_keys.add(key)
 
-        # Write to .env file to persist configurations
+        # Persist to this session's workspace .env file via ConfigManager
         workspace = get_session_workspace(request)
-        env_path = Path(workspace) / ".env"
-        lines = []
-        if env_path.exists():
-            lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
-
         key_to_env = {
             "model": "JULIUS_DEFAULT_MODEL",
             "agentName": "JULIUS_AGENT_NAME",
@@ -1702,60 +1606,43 @@ async def post_settings_handler(request: web.Request) -> web.Response:
             "deepseek_api_key": "DEEPSEEK_API_KEY",
             "openai_api_key": "OPENAI_API_KEY",
             "sarvam_api_key": "SARVAM_API_KEY",
+            "nvidia_api_key": "NVIDIA_API_KEY",
+            "anthropic_api_key": "ANTHROPIC_API_KEY",
+            "gemini_api_key": "GEMINI_API_KEY",
+            "groq_api_key": "GROQ_API_KEY",
+            "ollama_api_key": "OLLAMA_API_KEY",
             "use_perception": "JULIUS_USE_PERCEPTION",
         }
         for app_name in CONNECTOR_APPS:
             key_to_env[f"{app_name}_authenticated"] = f"{app_name.upper()}_AUTHENTICATED"
+            key_to_env[f"{app_name}_access_token"] = f"{app_name.upper()}_ACCESS_TOKEN"
+            key_to_env[f"{app_name}_refresh_token"] = f"{app_name.upper()}_REFRESH_TOKEN"
 
         env_updates = {}
         for k, v in settings.items():
-            if k in key_to_env:
-                val_str = str(v)
-                if key_to_env[k] == "JULIUS_SYSTEM_PROMPT":
-                    val_str = val_str.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
-                env_updates[key_to_env[k]] = val_str
+            if k not in key_to_env or is_masked_placeholder(v):
+                continue
+            # Preserve existing secrets on disk unless explicitly updated in this POST request
+            if is_sensitive_setting_key(k) and k not in updated_secret_keys and k not in data:
+                continue
+            val_str = str(v)
+            if key_to_env[k] == "JULIUS_SYSTEM_PROMPT":
+                val_str = val_str.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+            env_updates[key_to_env[k]] = val_str
 
-        new_lines = []
-        seen_keys = set()
-        for line in lines:
-            line_stripped = line.strip()
-            if line_stripped and not line_stripped.startswith("#") and "=" in line_stripped:
-                parts = line_stripped.split("=", 1)
-                k = parts[0].strip()
-                if k in env_updates:
-                    new_lines.append(f"{k}={env_updates[k]}")
-                    seen_keys.add(k)
-                    continue
-            new_lines.append(line)
+        ConfigManager(workspace=workspace).save_workspace_env(env_updates)
 
-        for k, v in env_updates.items():
-            if k not in seen_keys:
-                new_lines.append(f"{k}={v}")
-
-        with env_path.open("w", encoding="utf-8", newline="\n") as _env_f:
-            _env_f.write("\n".join(new_lines) + "\n")
-
-        # Dynamically inject into running environment
-        for k, v in env_updates.items():
-            os.environ[k] = v
-
-        # Dynamically update the shared voice manager config parameters
+        # Scope voice adjustments to this session only (without mutating global os.environ)
+        session_id = session.get("session_token") or _extract_session_token(request)
         voice_manager = request.app["voice_manager"]
-        voice_manager._voice_name = settings["voice_name"]
-        voice_manager._voice_rate = settings["voice_rate"]
-        voice_manager._stt_language = settings["stt_language"]
+        if session_id and session_id in getattr(voice_manager, "_sessions", {}):
+            voice_sess = voice_manager._sessions[session_id]
+            if getattr(voice_sess, "tts_engine", None) and getattr(voice_sess.tts_engine, "_custom_adapter", None):
+                adapter = voice_sess.tts_engine._custom_adapter
+                if hasattr(adapter, "_impl") and "voice_model" in data:
+                    adapter._impl._voice_model = str(data["voice_model"])
 
-        # Push new voice_model into env so adapter reads it on next call
-        if "voice_model" in data:
-            os.environ["JULIUS_VOICE_MODEL"] = str(data["voice_model"])
-            # Update active TTS adapters in any live sessions
-            for sid, session in voice_manager._sessions.items():
-                if session.tts_engine and session.tts_engine._custom_adapter:
-                    adapter = session.tts_engine._custom_adapter
-                    if hasattr(adapter, '_impl'):
-                        adapter._impl._voice_model = str(data["voice_model"])
-
-        return web.json_response({"status": "success", "settings": settings}, headers=headers)
+        return web.json_response({"status": "success", "settings": mask_settings_dict(settings)}, headers=headers)
     except Exception as exc:
         return web.json_response({"status": "error", "message": str(exc)}, status=400, headers=headers)
 
@@ -2214,9 +2101,7 @@ async def connector_callback_handler(request: web.Request) -> web.Response:
         
     with env_path.open("w", encoding="utf-8", newline="\n") as _env_f:
         _env_f.write("\n".join(new_lines) + "\n")
-    os.environ[env_var_name] = "true"
-    os.environ[token_var_name] = access_token
-    os.environ[refresh_var_name] = refresh_token
+    # Scope OAuth credentials to this user's session settings & workspace .env (never mutate global os.environ)
     
     # 3. Add to mcp_config.json
     config_path = Path(workspace) / "mcp_config.json"
@@ -2413,9 +2298,7 @@ async def connector_disconnect_handler(request: web.Request) -> web.Response:
             
     with env_path.open("w", encoding="utf-8", newline="\n") as _env_f:
         _env_f.write("\n".join(new_lines) + "\n")
-    os.environ[env_var_name] = "false"
-    os.environ.pop(token_var_name, None)
-    os.environ.pop(refresh_var_name, None)
+    # Scope connector disconnect state to session settings & workspace .env (never mutate global os.environ)
     
     # 3. Remove from mcp_config.json
     config_path = Path(workspace) / "mcp_config.json"
@@ -2429,7 +2312,7 @@ async def connector_disconnect_handler(request: web.Request) -> web.Response:
         except Exception as e:
             print(f"Error updating mcp_config.json for {app_id}: {e}")
             
-    return web.json_response({"status": "success", "settings": settings}, headers=headers)
+    return web.json_response({"status": "success", "settings": mask_settings_dict(settings)}, headers=headers)
 
 # ── Julius Build — Prompt-to-App Generation API ────────────────────────────────
 
@@ -2728,6 +2611,7 @@ def create_app(workspace: str) -> web.Application:
     app["audit_logger"] = audit_logger
 
     # Per-user and per-session isolation registries
+    app["session_registry"] = SessionRegistry(settings_loader=load_settings_from_workspace)
     app["llm_clients"] = {}         # legacy fallback
     app["user_llm_clients"] = {}    # user_id -> { provider_name -> WebLLMClient }
     app["active_tasks"] = {}        # session_id -> asyncio.Task
@@ -2746,8 +2630,9 @@ def create_app(workspace: str) -> web.Application:
     app["cluster_executor"] = ClusterExecutor(local_workspace=workspace)
     app["plugin_registry"] = get_plugin_registry(workspace)
 
-    # Phase 1: graceful shutdown via cleanup context
+    # Phase 1: graceful shutdown via cleanup context and explicit on_cleanup hook
     app.cleanup_ctx.append(cleanup_ctx)
+    app.on_cleanup.append(_on_app_cleanup)
 
     # Daemon Hardening Middleware (WS2.5, T1.5)
     daemon_sec = DaemonSecurityManager()

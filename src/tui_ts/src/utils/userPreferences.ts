@@ -108,14 +108,64 @@ export function saveShortcutHintsOverride(
   return saveUserPreferences({ shortcutHintsOverride: override }, customFile);
 }
 
+function readTomlModelFallback(): string | null {
+  const candidates = [
+    path.join(getPrefsDir(), 'config.toml'),
+    path.join(os.homedir(), '.config', 'julius', 'config.toml'),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (!fs.existsSync(cfgPath)) continue;
+      const raw = fs.readFileSync(cfgPath, 'utf-8');
+      const match = raw.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+      if (match && match[1]) {
+        return match[1].trim();
+      }
+    } catch {
+      // ignore fallback read failures
+    }
+  }
+  return null;
+}
+
 export function getLastUsedModel(): string | null {
   const prefs = loadUserPreferences();
-  return prefs.last_model || null;
+  return prefs.last_model || readTomlModelFallback();
 }
 
 export function saveLastUsedModel(modelId: string): void {
   if (!modelId) return;
   saveUserPreferences({ last_model: modelId });
+  try {
+    const cfgDir = getPrefsDir();
+    const cfgPath = path.join(cfgDir, 'config.toml');
+    const legacyPath = path.join(os.homedir(), '.config', 'julius', 'config.toml');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    let nextContent = '';
+    if (fs.existsSync(cfgPath)) {
+      let raw = fs.readFileSync(cfgPath, 'utf-8');
+      if (/^model\s*=\s*/m.test(raw)) {
+        raw = raw.replace(/^model\s*=.*$/m, `model = "${modelId}"`);
+      } else {
+        raw += `\nmodel = "${modelId}"\n`;
+      }
+      nextContent = raw;
+    } else {
+      nextContent = `# Julius Configuration\nmodel = "${modelId}"\n`;
+    }
+    fs.writeFileSync(cfgPath, nextContent, 'utf-8');
+    if (legacyPath !== cfgPath && fs.existsSync(legacyPath)) {
+      let legacyRaw = fs.readFileSync(legacyPath, 'utf-8');
+      if (/^model\s*=\s*/m.test(legacyRaw)) {
+        legacyRaw = legacyRaw.replace(/^model\s*=.*$/m, `model = "${modelId}"`);
+      } else {
+        legacyRaw += `\nmodel = "${modelId}"\n`;
+      }
+      fs.writeFileSync(legacyPath, legacyRaw, 'utf-8');
+    }
+  } catch {
+    // non-fatal TOML sync failure
+  }
 }
 
 export function getSavedEffortLevel(): ReasoningEffort | null {

@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from src.db.pragmas import apply_production_pragmas
+
 logger = logging.getLogger(__name__)
 
 
@@ -98,7 +100,7 @@ class WorkingStateManager:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            apply_production_pragmas(conn)
             yield conn
             conn.commit()
         finally:
@@ -295,7 +297,7 @@ class AppGenerationStore:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            apply_production_pragmas(conn)
             yield conn
             conn.commit()
         finally:

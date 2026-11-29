@@ -7,13 +7,15 @@ import { PassThrough } from 'stream';
 import { render } from 'ink';
 import { EventEmitter } from 'events';
 import { App } from '../src/App.js';
-import { ThinkingDot } from '../src/components/ThinkingDot.js';
+import { ThinkingDot, sanitizeThought } from '../src/components/ThinkingDot.js';
 import { resetUserPreferencesCache } from '../src/utils/userPreferences.js';
 import {
   stripThinkingPrefix,
   cleanThinkingLabel,
   formatThinkingHeader,
   dedupeThoughtLines,
+  mergeThoughtLines,
+  mergeThoughtContent,
 } from '../src/utils/thinkingFormat.js';
 import type { AgentBridge } from '../src/bridge/AgentBridge.js';
 import type { JuliusBridgeEvent } from '../src/types.js';
@@ -115,6 +117,59 @@ async function testDynamicThinkingAndTwoTierControls() {
   assert.strictEqual(deduped.length, 2);
   assert.strictEqual(deduped[0], "SSRF provider test correctly failed with 'Blocked'.");
   assert.strictEqual(deduped[1], 'Moving to step 6.');
+
+  // Incremental prefix lines inside dedupeThoughtLines & mergeThoughtLines must collapse in-place
+  const collapsedPrefixes = dedupeThoughtLines([
+    'We need execute task. First run_bash mkdir.',
+    'I will',
+    'I will create a',
+    'I will create a self',
+    'I will create a self-contained login page project',
+  ]);
+  assert.deepStrictEqual(collapsedPrefixes, [
+    'We need execute task. First run_bash mkdir.',
+    'I will create a self-contained login page project',
+  ]);
+
+  let mergedStream: string[] = [];
+  const pingPongEvents = [
+    'We need execute task. First run_bash mkdir.',
+    'I will',
+    'We need execute task. First run_bash mkdir.',
+    'I will create a',
+    'We need execute task. First run_bash mkdir.',
+    'I will create a self',
+    'I will create a self-contained login page project on the Desktop with separate HTML, CSS, and JavaScript files',
+  ];
+  for (const ev of pingPongEvents) {
+    mergedStream = mergeThoughtLines(mergedStream, ev);
+  }
+  assert.strictEqual(mergedStream.length, 2, `Expected 2 merged lines, got: ${JSON.stringify(mergedStream)}`);
+  assert.strictEqual(mergedStream[0], 'We need execute task. First run_bash mkdir.');
+  assert.ok(mergedStream[1]?.endsWith('JavaScript files'));
+
+  const mergedContent = mergeThoughtContent(
+    'Step 1 analysis complete.',
+    'Step 2 will inspect package.json',
+    { sealed: true },
+  );
+  assert.strictEqual(mergedContent, 'Step 1 analysis complete.\nStep 2 will inspect package.json');
+
+  // cleanThinkingLabel must strip dangling prepositions when truncating
+  const cleanTruncHdr = cleanThinkingLabel(
+    'I will create a self-contained login page project on the Desktop with separate HTML, CSS, and JavaScript files',
+  );
+  assert.ok(
+    !cleanTruncHdr.endsWith(' with') && cleanTruncHdr.endsWith('…'),
+    `Expected clean ellipsis without dangling preposition, got: "${cleanTruncHdr}"`,
+  );
+
+  // sanitizeThought preserves paragraphs and does not corrupt prose mentioning "thought"
+  const proseMentioningThought = sanitizeThought(
+    '<think>First paragraph checking code.\nSecond paragraph notes "thought": "foo" in regex.</think>',
+  );
+  assert.ok(proseMentioningThought.includes('First paragraph checking code.'));
+  assert.ok(proseMentioningThought.includes('Second paragraph notes "thought": "foo" in regex.'));
 
   // Also test ThinkingDot directly with duplicated prefix label
   const tdOut = new PassThrough() as any;
@@ -283,7 +338,62 @@ async function testDynamicThinkingAndTwoTierControls() {
   assert.ok(!frame.includes('+const x = 2;'), 'Ctrl+O collapse must close diff block');
   console.log('   ✅ Two-tier Ctrl+O and Ctrl+T state matrix verified.\n');
 
-  // TEST 7: Ctrl+I ignored, Escape cancels active task
+  // TEST 7: Incremental prefix thought snapshots + ping-pong re-emissions never create duplicate lines
+  console.log('🔹 [Test 7] Verifying incremental thought snapshots collapse in-place with Ctrl+T open...');
+  // Note: Test 6 left isThinkingTextOpen=true when closing Ctrl+O, so Ctrl+T prose is already ON!
+  const baseThought = 'We need execute task cleanly before editing files.';
+  const progressiveSeq = [
+    baseThought,
+    'I will',
+    baseThought,
+    'I will create a',
+    baseThought,
+    'I will create a self',
+    'I will create a self-contained login page project on the Desktop with separate HTML, CSS, and JavaScript files',
+  ];
+  for (const th of progressiveSeq) {
+    (mockBridge as any).emit('bridge_event', { kind: 'thought', thought: th } as JuliusBridgeEvent);
+    await sleep(25);
+  }
+  await sleep(140);
+  const lastFrame7 = lastChunk.replace(/\x1b\[[0-9;?]*[a-zA-Z~]/g, '').replace(/\x1b\]22;[^\x07\x1b]*(\x07|\x1b\\)/g, '');
+  assert.ok(lastFrame7.includes('I will create a self-contained login page project'), `Missing final merged thought:\n${lastFrame7}`);
+  assert.ok(lastFrame7.includes(baseThought), `Missing base thought:\n${lastFrame7}`);
+  const linesInFrame = lastFrame7.split('\n').map((l) => l.trim());
+  assert.ok(
+    !linesInFrame.some((l) => l === '› I will' || l === '› I will create a' || l === '› I will create a self'),
+    `Incremental prefix lines leaked into Thinking panel:\n${lastFrame7}`,
+  );
+  assert.strictEqual(
+    lastFrame7.split(baseThought).length - 1,
+    1,
+    `Ping-pong baseThought appeared multiple times in rendered frame:\n${lastFrame7}`,
+  );
+  console.log('   ✅ Progressive thought snapshots & ping-pong duplicates collapsed cleanly into 1 line.\n');
+
+  // TEST 8: step_start restores live thinking spinner during multi-step runs
+  console.log('🔹 [Test 8] Verifying step_start reactivates live spinner across steps...');
+  (mockBridge as any).emit('bridge_event', { kind: 'action_scheduled', action: 'run_bash', command: 'ls' } as JuliusBridgeEvent);
+  await sleep(50);
+  (mockBridge as any).emit('bridge_event', {
+    kind: 'tool_completed',
+    tool_name: 'run_bash',
+    command: 'ls',
+    output: 'ok',
+    duration_s: 0.2,
+    success: true,
+  } as JuliusBridgeEvent);
+  await sleep(50);
+  (mockBridge as any).emit('bridge_event', { kind: 'step_start', step: 2, max_steps: 5 } as JuliusBridgeEvent);
+  await sleep(140);
+  const step2Frame = lastChunk.replace(/\x1b\[[0-9;?]*[a-zA-Z~]/g, '').replace(/\x1b\]22;[^\x07\x1b]*(\x07|\x1b\\)/g, '');
+  assert.ok(
+    /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(step2Frame),
+    `Expected live spinner after step_start on step 2, got:\n${step2Frame}`,
+  );
+  console.log('   ✅ Multi-step step_start reactivated active thinking spinner.\n');
+
+  // TEST 9: Ctrl+I ignored, Escape cancels active task
   screenBuffer = '';
   mockStdin.write('\x09');
   await sleep(100);
