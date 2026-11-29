@@ -560,6 +560,15 @@ export function listInstalledConnectors(): InstalledConnectorRecord[] {
   return Object.values(installed.connectors).sort((a, b) => a.id.localeCompare(b.id));
 }
 
+export function getInstalledConnector(id: string): InstalledConnectorRecord | undefined {
+  const installed = readInstalledIndex();
+  const norm = normalizeConnectorKey(id);
+  const resolvedId = installed.connectors[id]
+    ? id
+    : Object.keys(installed.connectors).find((k) => normalizeConnectorKey(k) === norm);
+  return resolvedId ? installed.connectors[resolvedId] : undefined;
+}
+
 export async function updateInstalledConnectors(targetId?: string, yes = true): Promise<string[]> {
   const records = listInstalledConnectors();
   const targets = targetId ? records.filter((r) => normalizeConnectorKey(r.id) === normalizeConnectorKey(targetId)) : records;

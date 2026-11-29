@@ -1,8 +1,9 @@
 import { existsSync, rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { loadCatalog } from './catalog.js';
 import { generateConnectorFromTarget, verifyConnectorPackage } from './factory.js';
 import {
+  getInstalledConnector,
   linkConnector,
   listInstalledConnectors,
   setConnectorEnabled,
@@ -176,12 +177,19 @@ export async function runConnectorCli(argv: string[]): Promise<number> {
     }
 
     if (subcmd === 'verify') {
-      const targetDir = positionals[0];
-      if (!targetDir) {
-        console.error('Usage: julius link verify <connector-dir>');
+      const target = positionals[0];
+      if (!target) {
+        console.error('Usage: julius link verify <connector-id|connector-dir>');
         return 1;
       }
-      const res = await verifyConnectorPackage(resolve(targetDir));
+      let targetDir = resolve(target);
+      if (!existsSync(join(targetDir, 'connector.json'))) {
+        const installedRec = getInstalledConnector(target);
+        if (installedRec?.install_dir && existsSync(join(installedRec.install_dir, 'connector.json'))) {
+          targetDir = installedRec.install_dir;
+        }
+      }
+      const res = await verifyConnectorPackage(targetDir);
       console.log(JSON.stringify(res, null, 2));
       return res.passed ? 0 : 1;
     }
